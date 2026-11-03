@@ -39,6 +39,8 @@ class Setup(private val host: Host, private val overlays: Overlays) {
         fun savedName(): String?
         fun chooseComputer(address: String, name: String)
         fun finishOnboarding()
+        /** 教程里换了语音识别用哪个（VoiceEngine 已经存好）：语音按钮跟着换 */
+        fun voiceEngineChanged() {}
         /** 扫电脑上的二维码：蓝牙配对、局域网绑定（forWhat 只做其中一种；ANY 能做的都做） */
         fun scanComputer(forWhat: ScanFor = ScanFor.ANY) {}
         /** 扫码绑定的电脑叫什么；没绑定、电脑上解除了是 null */

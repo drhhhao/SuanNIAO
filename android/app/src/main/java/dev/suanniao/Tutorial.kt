@@ -48,7 +48,8 @@ import kotlin.math.sin
 
 /**
  * 使用教程：整屏，左右滑或点下面的按钮翻页。每页上面一幅会动的小画，下面几句大白话。
- * 页：欢迎 · 在电脑上打开蒜鸟 · 选连接方式 · （蓝牙：配对 · 选电脑｜局域网：扫码） · 触控板 · 按键 · 语音 · ⋯ 菜单 · 准备好了
+ * 页：欢迎 · 在电脑上打开蒜鸟 · 选连接方式 · （蓝牙：配对 · 选电脑｜局域网：扫码） · 触控板 · 按键 · 语音 · 语音识别用哪个 ·
+ * 换电脑 · ⋯ 菜单 · 准备好了
  * 只走选中的那条路：没走的页不显示、不算圆点（还没选时按蓝牙那条算）；没选之前翻不过选择页
  * - 第一次打开时自动出来（firstRun）：连电脑那几步就在这里做，做完的打上勾；「跳过」「开始使用」都进主界面
  * - ⋯ 菜单里能再看：右上角是「关闭」，最后一页是「完成」
@@ -109,6 +110,16 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
     private lateinit var lanOption: OptionCard
     private lateinit var nextLine: TextView
     private lateinit var pathNote: TextView
+    // 「语音识别用哪个」那页：豆包（默认）还是本地模型，选本地就开始下模型
+    private lateinit var voiceChoicePage: PageView
+    private lateinit var doubaoCard: VoiceCard
+    private lateinit var localCard: VoiceCard
+    private val modelListener = ModelStore.Listener { if (isOpen) updateVoice() }
+    /** 画里用的状态（updateVoice 时记下，画的时候不再每帧去查文件） */
+    private var voiceNow: String? = null
+    private var modelHave = false
+    private var modelBusy = false
+    private var modelPct = 0
     private lateinit var batteryHolder: FrameLayout
     private var batteryKey: String? = null
     private val limeBg get() = if (palette.dark) 0xFF33441A.toInt() else 0xFFDCF7A1.toInt()
@@ -144,9 +155,12 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
             else -> null
         }
         build()
+        ModelStore.addListener(modelListener)
+        updateVoice()
         val target = page.coerceIn(0, last)
         current = target
         reachedPad = target >= pages.indexOf(padPage)
+        if (pages.getOrNull(target) === voiceChoicePage) prefs.edit().putBoolean(VoiceEngine.KEY_TOLD, true).apply()
         update(animate = false)
         screen = overlays.screen(root).apply {
             onBack = { back() }
@@ -171,6 +185,7 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
         val edit = prefs.edit().putBoolean(KEY_SEEN, true)
         if (reachedPad) edit.putBoolean(KEY_GUIDE_SEEN, true)
         edit.apply()
+        ModelStore.removeListener(modelListener)
         screen = null
     }
 
@@ -268,6 +283,8 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
         if (i == current) return
         current = i
         if (i >= pages.indexOf(padPage)) reachedPad = true
+        // 翻到过「语音识别用哪个」：说过录音会发到豆包了，第一次用豆包时不用再提醒
+        if (pages.getOrNull(i) === voiceChoicePage) prefs.edit().putBoolean(VoiceEngine.KEY_TOLD, true).apply()
         nav.setLabel(labelFor(i), animate = true)
         nav.dimTo(blocked(i))
         Ui.buzz(root, Ui.Buzz.TICK)
@@ -434,7 +451,17 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
             title("按住说话，字直接打到电脑上")
             para("按住语音键说话，说的话会变成文字，打在电脑上光标所在的地方。")
             para("要说很久，就按住往**上滑**锁定，之后可以松手，说完**点一下**结束。")
-            tip("识别在手机上完成，录音不会上传。")
+            tip("下一页选识别方式：**豆包**联网、最准；**本地**不上传。")
+        }
+        voiceChoicePage = page(VoiceChoiceScene(context), 0.34f) {
+            eyebrow("怎么用 · 语音识别")
+            title("语音识别用哪个")
+            para("语音会**联网发到豆包**识别。\n不想上传，可以下载本地模型。")
+            doubaoCard = VoiceCard(context, cloud = true)
+            extra(doubaoCard, 16f)
+            localCard = VoiceCard(context, cloud = false)
+            extra(localCard, 10f)
+            para("以后在「⋯ → 语音识别」里随时能换。", 12f).textSize = 13f
         }
         page(SwitchScene(context), 0.52f) {
             eyebrow("怎么用 · 换电脑")
@@ -473,6 +500,93 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
         nav.animate().alpha(1f).translationY(0f).setStartDelay(300).setDuration(560).setInterpolator(Ui.EASE).start()
         topBar.alpha = 0f
         topBar.animate().alpha(1f).setStartDelay(180).setDuration(500).setInterpolator(Ui.EASE).start()
+    }
+
+    // ───────── 语音识别用哪个 ─────────
+
+    /** 选了豆包（默认）还是本地；选了系统引擎（菜单里）两个都不勾 */
+    private fun voiceChoice(): String? {
+        val e = VoiceEngine.get(context)
+        return when {
+            e == VoiceEngine.DOUBAO -> VoiceEngine.DOUBAO
+            VoiceEngine.isLocal(e) -> "local"
+            else -> null
+        }
+    }
+
+    private fun chooseVoice(cloud: Boolean) {
+        val now = voiceChoice()
+        if (cloud) {
+            if (now != VoiceEngine.DOUBAO) {
+                VoiceEngine.set(context, VoiceEngine.DOUBAO)
+                Ui.buzz(root, Ui.Buzz.TAP)
+            }
+        } else {
+            if (now != "local") {
+                VoiceEngine.set(context, ModelStore.spec(context).name)
+                Ui.buzz(root, Ui.Buzz.TAP)
+            }
+            ModelStore.start(context) // 已经有了、正在下就什么都不做
+        }
+        host.voiceEngineChanged()
+        updateVoice()
+    }
+
+    /** 豆包卡片里的「同时下载本地模型」：没下就开始下，正在下就取消；下好了不动 */
+    private fun toggleBackup() {
+        when {
+            ModelStore.installed(context) -> return
+            ModelStore.downloading -> ModelStore.cancel(context)
+            else -> ModelStore.start(context)
+        }
+        Ui.buzz(root, Ui.Buzz.TAP)
+        updateVoice()
+    }
+
+    private fun updateVoice() {
+        if (!::doubaoCard.isInitialized) return
+        val choice = voiceChoice()
+        val have = ModelStore.installed(context)
+        val busy = ModelStore.downloading
+        voiceNow = choice
+        modelHave = have
+        modelBusy = busy
+        modelPct = ModelStore.percent(context)
+        val err = ModelStore.error
+        val pct = if (busy) ModelStore.percent(context) / 100f else null
+        val size = ModelStore.sizeText(context)
+        doubaoCard.set(
+            chosen = choice == VoiceEngine.DOUBAO,
+            line1 = "联网识别，录音发到豆包",
+            line2 = "口音、方言、中英混说都认得",
+            backup = when {
+                have -> "已装好，没网时自动用它"
+                busy -> ModelStore.progressText(context)
+                err != null -> "没下成：$err"
+                else -> "没网时自动用它 · $size"
+            },
+            backupOn = have || busy,
+            progress = if (choice == VoiceEngine.DOUBAO) pct else null,
+        )
+        val local = choice == "local"
+        localCard.set(
+            chosen = local,
+            line1 = when {
+                have -> "已装好，不用联网"
+                local && busy -> ModelStore.progressText(context)
+                local && err != null -> "没下成：$err"
+                else -> "下载模型$size，不联网"
+            },
+            line2 = when {
+                have -> "错字比豆包多一些"
+                local && busy -> "可以先往下看，装好自动用"
+                local && err != null -> "点这里再试一次"
+                else -> "错字多一些，建议连 Wi-Fi 下"
+            },
+            backup = null,
+            backupOn = false,
+            progress = if (local) pct else null,
+        )
     }
 
     // ───────── 连电脑那几步的状态 ─────────
@@ -1196,6 +1310,188 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
                     invalidate()
                 }
                 start()
+            }
+        }
+    }
+
+    /**
+     * 「语音识别用哪个」页上的一种：图标、名字和一个标签、两行说明、右边一个单选圈。选中了是黑框、图标反白。
+     * 豆包那张选中时下面多一行「同时下载本地模型」的勾选框；在下模型时小字下面一条进度条
+     */
+    @SuppressLint("ViewConstructor")
+    private inner class VoiceCard(ctx: Context, private val cloud: Boolean) : LinearLayout(ctx) {
+        private val icon = VoiceIcon(ctx, cloud)
+        private val radio = Radio(ctx)
+        private val line1 = overlays.text("", 13f, 650, palette.fg).apply { setPadding(0, dp(4f), 0, 0) }
+        private val line2 = overlays.text("", 13f, 650, palette.sub).apply { setPadding(0, dp(1f), 0, 0) }
+        private val bar = Ui.ProgressLine(ctx, palette)
+        private val box = CheckBox(ctx)
+        private val backupText = overlays.text("", 12f, 650, palette.sub)
+        private val backupRow = LinearLayout(ctx).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10f), 0, dp(2f))
+            addView(box, LayoutParams(dp(20f), dp(20f)))
+            addView(LinearLayout(ctx).apply {
+                orientation = VERTICAL
+                addView(overlays.text("同时下载本地模型", 13.5f, 800, palette.fg))
+                addView(backupText.apply { setPadding(0, dp(2f), 0, 0) })
+            }, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(10f) })
+            setOnClickListener { toggleBackup() }
+        }
+        private val divider = View(ctx).apply { setBackgroundColor(palette.line) }
+        private var chosen = false
+
+        init {
+            orientation = VERTICAL
+            setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
+            addView(LinearLayout(ctx).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(icon, LayoutParams(dp(42f), dp(42f)))
+                addView(LinearLayout(ctx).apply {
+                    orientation = VERTICAL
+                    addView(LinearLayout(ctx).apply {
+                        orientation = HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(overlays.text(if (cloud) "豆包识别" else "本地识别", 16f, 900, palette.fg))
+                        addView(overlays.text(if (cloud) "最准" else "不上传", 11.5f, 850, if (cloud) limeInk else palette.sub).apply {
+                            background = Ui.round(if (cloud) limeBg else palette.bg, dpf(9f))
+                            setPadding(dp(7f), dp(2f), dp(7f), dp(2f))
+                        }, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8f) })
+                    })
+                    addView(line1)
+                    addView(line2)
+                    addView(bar, LayoutParams(MATCH_PARENT, dp(3f)).apply { topMargin = dp(8f) })
+                }, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12f) })
+                addView(radio, LayoutParams(dp(22f), dp(22f)).apply { marginStart = dp(8f) })
+            })
+            if (cloud) {
+                addView(divider, LayoutParams(MATCH_PARENT, Ui.hairline(ctx).toInt().coerceAtLeast(1)).apply {
+                    topMargin = dp(12f)
+                    marginStart = dp(54f)
+                })
+                addView(backupRow, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { marginStart = dp(54f) })
+            }
+            Ui.springy(this, 0.98f)
+            setOnClickListener { chooseVoice(cloud) }
+            paint()
+        }
+
+        fun set(chosen: Boolean, line1: String, line2: String, backup: String?, backupOn: Boolean, progress: Float?) {
+            this.chosen = chosen
+            if (this.line1.text.toString() != line1) this.line1.text = line1
+            if (this.line2.text.toString() != line2) this.line2.text = line2
+            bar.visibility = if (progress != null) View.VISIBLE else View.GONE
+            if (progress != null) bar.fraction = progress
+            if (cloud) {
+                val show = if (chosen) View.VISIBLE else View.GONE
+                divider.visibility = show
+                backupRow.visibility = show
+                box.on = backupOn
+                if (backup != null && backupText.text.toString() != backup) backupText.text = backup
+            }
+            paint()
+        }
+
+        private fun paint() {
+            background = if (chosen) Ui.round(palette.tile, dpf(20f), dp(2f), palette.fg)
+            else Ui.round(palette.tile, dpf(20f), Ui.hairline(context).toInt(), palette.line)
+            icon.on = chosen
+            radio.on = chosen
+            contentDescription = (if (cloud) "豆包识别" else "本地识别") + if (chosen) "，已选" else ""
+        }
+    }
+
+    /** 语音识别卡片上的图标：圆里一朵云（豆包）或一部手机（本地）；选中了黑底白标 */
+    @SuppressLint("ViewConstructor")
+    private inner class VoiceIcon(ctx: Context, private val cloud: Boolean) : View(ctx) {
+        var on = false
+            set(v) {
+                if (field != v) {
+                    field = v
+                    invalidate()
+                }
+            }
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val box = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            val r = min(width, height) / 2f
+            canvas.save()
+            canvas.translate(width / 2f, height / 2f)
+            fill.color = if (on) palette.fg else palette.bg
+            canvas.drawCircle(0f, 0f, r, fill)
+            val u = r / 15f
+            canvas.scale(u, u)
+            ink.color = if (on) palette.tile else palette.fg
+            ink.strokeWidth = 1.8f
+            if (cloud) {
+                ink.style = Paint.Style.FILL
+                canvas.drawPath(cloudPath(0f, 1f, 0.24f), ink)
+                ink.style = Paint.Style.STROKE
+            } else {
+                box.set(-4.6f, -8f, 4.6f, 8f)
+                canvas.drawRoundRect(box, 2.2f, 2.2f, ink)
+                canvas.drawLine(-1.2f, 5f, 1.2f, 5f, ink)
+            }
+            canvas.restore()
+        }
+    }
+
+    /** 一朵云（几个圆并在一起）：中心 (cx, cy)，s = 1 时宽约 64、高约 42 */
+    private fun cloudPath(cx: Float, cy: Float, s: Float): Path {
+        val p = Path().apply { addCircle(cx - 16f * s, cy + 4f * s, 14f * s, Path.Direction.CW) }
+        p.op(Path().apply { addCircle(cx + 2f * s, cy - 6f * s, 18f * s, Path.Direction.CW) }, Path.Op.UNION)
+        p.op(Path().apply { addCircle(cx + 20f * s, cy + 5f * s, 13f * s, Path.Direction.CW) }, Path.Op.UNION)
+        p.op(Path().apply { addRect(cx - 16f * s, cy + 4f * s, cx + 20f * s, cy + 18f * s, Path.Direction.CW) }, Path.Op.UNION)
+        return p
+    }
+
+    /** 方的勾选框：勾上是黑底白勾 */
+    @SuppressLint("ViewConstructor")
+    private inner class CheckBox(ctx: Context) : View(ctx) {
+        var on = false
+            set(v) {
+                if (field != v) {
+                    field = v
+                    invalidate()
+                }
+            }
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val box = RectF()
+        private val path = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val sw = dpf(1.8f)
+            if (on) {
+                paint.style = Paint.Style.FILL
+                paint.color = palette.fg
+                box.set(0f, 0f, w, w)
+                canvas.drawRoundRect(box, w * 0.3f, w * 0.3f, paint)
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = dpf(2.2f)
+                paint.color = palette.tile
+                path.reset()
+                path.moveTo(w * 0.26f, w * 0.52f)
+                path.lineTo(w * 0.44f, w * 0.7f)
+                path.lineTo(w * 0.76f, w * 0.34f)
+                canvas.drawPath(path, paint)
+            } else {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = sw
+                paint.color = palette.mut
+                box.set(sw / 2f, sw / 2f, w - sw / 2f, w - sw / 2f)
+                canvas.drawRoundRect(box, w * 0.3f, w * 0.3f, paint)
             }
         }
     }
@@ -2695,6 +2991,107 @@ class Tutorial(private val host: Setup.Host, private val overlays: Overlays, pri
      * 选好一种以后：另一条淡下去，选中的那条变实线、标志外面一圈绿，一直在送照片
      */
     @SuppressLint("ViewConstructor")
+    /**
+     * 「语音识别用哪个」的画：左边手机在听（声波跳），中间一条路上麦克风标志，右边一朵写着「豆包」的云。
+     * 选了豆包：路是实线、小点往云那边走，「联网」绿标签；选了本地：云和路淡掉，手机下面「本地模型」绿标签（下载中带百分比）
+     */
+    private inner class VoiceChoiceScene(ctx: Context) : Scene(ctx, 1800f) {
+        private val lime = 0xFF9BE03A.toInt()
+        private val y = 112f
+
+        override fun render() {
+            val intro = ease(seg(0f, 560f))
+            val local = voiceNow == "local"
+            val busy = modelBusy
+            val have = modelHave
+            val cloudA = intro * (if (local) 0.25f else 1f)
+
+            // 路：豆包是实线，小点往云走；本地是灰虚点
+            if (!local) {
+                line.color = Ui.alpha(palette.fg, intro)
+                line.strokeWidth = 1.6f
+                c.drawLine(122f, y, 141f, y, line)
+                c.drawLine(169f, y, 190f, y, line)
+                for (i in 0 until 3) {
+                    val k = ((t / 1400f) + i / 3f) % 1f
+                    val x = lerp(124f, 188f, k)
+                    if (x in 139f..171f) continue
+                    fill.color = Ui.alpha(lime, intro * seg(0f, 0.1f, k) * (1f - seg(0.9f, 1f, k)))
+                    c.drawCircle(x, y, 2f, fill)
+                }
+            } else {
+                for (i in 0 until 17) {
+                    val x = 122f + i * 4.2f
+                    if (x in 141f..169f) continue
+                    fill.color = Ui.alpha(palette.fg, 0.2f * intro)
+                    c.drawCircle(x, y, 1.1f, fill)
+                }
+            }
+            // 路中间的麦克风标志
+            val s = pop(seg(150f, 650f))
+            if (s > 0f) {
+                c.save()
+                c.translate(155f, y)
+                c.scale(s, s)
+                if (!local) {
+                    line.color = Ui.alpha(lime, intro)
+                    line.strokeWidth = 1.6f
+                    c.drawCircle(0f, 0f, 14f, line)
+                }
+                fill.color = Ui.alpha(palette.fg, cloudA)
+                c.drawCircle(0f, 0f, 11f, fill)
+                mic(0f, 0.6f, Ui.alpha(palette.tile, cloudA), 0.62f)
+                c.restore()
+            }
+            if (!local) chip("联网", 155f, y - 24f, intro, true)
+
+            // 云：豆包
+            c.save()
+            c.translate(10f * (1f - intro), 0f)
+            val cloud = cloudPath(232f, y - 2f, 0.92f)
+            fill.color = Ui.alpha(palette.tile, cloudA)
+            c.drawPath(cloud, fill)
+            line.color = Ui.alpha(palette.fg, cloudA)
+            line.strokeWidth = 2f
+            c.drawPath(cloud, line)
+            textMid("豆包", 234f, y + 4f, 11f, 900, Ui.alpha(palette.fg, cloudA))
+            c.restore()
+
+            // 手机：在听，声波跳
+            c.save()
+            c.translate(-10f * (1f - intro), 0f)
+            phoneBody(58f, 52f, 112f, 168f, 10f, intro)
+            for (i in 0 until 6) {
+                val h = 6f + 13f * abs(wave(900f + i * 130f, i * 0.37f))
+                fill.color = Ui.alpha(palette.fg, 0.85f * intro)
+                rr(68.5f + i * 6.4f, 98f - h / 2f, 71.5f + i * 6.4f, 98f + h / 2f, 1.5f, fill)
+            }
+            fill.color = Ui.alpha(palette.tile, intro)
+            rr(68f, 132f, 102f, 156f, 6f, fill)
+            mic(85f, 145f, Ui.alpha(palette.fg, intro), 0.5f)
+            c.restore()
+
+            // 手机下面：本地模型（选了本地，或者在下、下好了）
+            if (local || busy || have) {
+                val label = when {
+                    have -> "本地模型 ✓"
+                    busy -> "本地模型 $modelPct%"
+                    else -> "本地模型"
+                }
+                chip(label, 85f, 186f, intro, local || have || busy)
+            }
+        }
+
+        /** 绿底（on）或白底的小标签 */
+        private fun chip(s: String, x: Float, cy: Float, a: Float, on: Boolean) {
+            if (a <= 0f) return
+            val w = textWidth(s, 7f, 850) + 14f
+            fill.color = Ui.alpha(if (on) limeBg else palette.tile, a)
+            rr(x - w / 2f, cy - 8f, x + w / 2f, cy + 8f, 8f, fill)
+            textMid(s, x, cy, 7f, 850, Ui.alpha(if (on) limeInk else palette.sub, a))
+        }
+    }
+
     private inner class ChoiceScene(ctx: Context) : Scene(ctx, 2400f) {
         private val lime = 0xFF9BE03A.toInt()
         private val sky = if (palette.dark) 0xFF2D4157.toInt() else 0xFFCFE6F7.toInt()

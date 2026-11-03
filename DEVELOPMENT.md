@@ -4,9 +4,15 @@
 
 > 英文名 SuanNIAO，原名 PhonePad。电脑端 0.7.5、手机端 0.9.4 起，exe、数据文件夹、手机包名这些内部名字也都改成了 SuanNIAO；PhonePad 只留在认旧版文件、换掉旧版的代码里。
 
-把小米 13 变成电脑的触控板、快捷键面板和语音输入。手机和电脑通过蓝牙连接；语音在手机上识别（本地模型，不用联网），只把文字发给电脑。方案见上一级目录的 `方案.md`。
+把小米 13 变成电脑的触控板、快捷键面板和语音输入。手机和电脑通过蓝牙或局域网连接；语音在手机上识别成文字（默认联网用豆包识别，也可以下载本地模型、不联网），只把文字发给电脑。方案见上一级目录的 `方案.md`。
 
-## 当前版本：电脑端 0.7.22 · 手机端 0.9.21
+## 当前版本：电脑端 0.7.22 · 手机端 0.9.22
+
+- 手机端 0.9.22：语音识别加「豆包识别 · 最准」（用户 2026-11-03 定：选项 B 公开发布、做成可选、排在本地模型上面、用不了退回本地）。详见下面「豆包云端识别」。
+  - 新文件 `DoubaoAsr.kt`；`LocalAsr` 加 `Dictating` 接口、`Listener.onFallback`、`Dictation(external = true)`（`push` / `endInput`，声音由别人送进来）；`VoiceButton.cloud`，`LocalPress` 按 cloud 选 `DoubaoAsr.Dictation` 或 `LocalAsr.Dictation`，`onFallback` → `onNotice`；菜单 `asr_engine = "doubao"`（`ASR_DOUBAO`），`chosenModel()` 这时是退回用的本地模型，照样预加载；选了豆包 `applyVoiceSettings` 调 `DoubaoAsr.ensureRegistered`。
+  - 新依赖：OkHttp 4.12.0（带 Okio）、Concentus 1.0.2（纯 Java Opus 编码），许可证加进 `assets/licenses.txt`。安装包多约 1 MB。
+  - 同一版还把安装包里的模型拿掉了（用户 2026-11-03：「模型打包成一个包，只在模型变化时才上传」「老用户自己选」「默认豆包，引导里说清楚」「豆包用不了主动提示下载本地模型」）。详见下面「本地模型另外下载」。
+    - 打板在 `xiaomi13\界面打板\豆包识别\`，用户定了：默认选好豆包、本地可选（不像连接方式那页非选不可）；老用户更新后提示一次。
 
 - 电脑端 0.7.22：只改了 `app.slint` 里教手机怎么连的文字（「＋ 添加电脑」/ 电脑名 →「扫码连接电脑」「手机蓝牙选择」），配合手机 0.9.21。
 
@@ -233,7 +239,7 @@
   - 句子之间的「。」要等听到下一句开头才出，重置会丢标点，正好在重置时说的字也会被切坏。
   - 这样识别出的文字只会往后追加，所以可以边说边打：手机只发新增的字（`text`，`mode: "type"`，中间几段 `enter: false`）。
   - 松手后补 1 秒静音收尾，最后一句没有标点就补「。」。
-- **装模型**：正式版安装包里带着 `x-asr-480ms`（放在 assets 的 `models/` 下，四个文件约 160 MB；发版时 `release.yml` 从上面的地址下载、核对指纹，`android/app/build.gradle.kts` 把它打进去）。本机打的 debug 包默认不带，装得快；要带就加 `-PbundleModel`（取自 `models\x-asr-480ms`）。
+- **装模型**：0.9.22 起安装包不带模型，App 里下载到 App 的专属目录 `files/models/<名字>/`（见下面「本地模型另外下载」）；`LocalAsr.models()` 列出 assets 的 `models/` 下（`-PbundleModel` 打的包）和专属目录下文件齐全的模型。
   其他模型（比如 960ms）用 adb 推到 App 的专属目录（重装 App 不会丢，卸载会丢），和安装包里的同名时用安装包里的。电脑上的模型在 `models\` 下，目录名就是菜单里显示的名字：
 
 ```
@@ -252,6 +258,17 @@ adb shell chmod -R 777 /sdcard/Android/data/dev.suanniao/files/models
   - 调试版的其他测试入口（同样用 `am start` 传）：`--ez debugOnboarding true`（第一次打开时的教程）、`--ei debugTutorial 页码`（从第几页打开教程，0 起）、`--ez debugGuide true`、`--ez debugMenu true`、`--ez debugPending true`、`--el debugDimMs 毫秒`、`--es debugConfigFile 文件`。
   - 检查更新：`--es debugUpdateUrl http://电脑的地址/latest.json`（空字符串换回 GitHub，马上查一次），加 `--ez debugUpdateAuto true` 当成打开 App 时的自动检查，加 `--ez debugUpdateInstall true` 让调试版也下载、安装（装的得是同一台电脑打的、versionCode 更大的调试版）。
   - 往电脑上打字的测试之前，先用 `tools\type_target.ps1` 开测试窗口，并用 `tools\foreground.ps1` 确认它在前台，别打进别的窗口。
+
+## 豆包云端识别（0.9.22 起）
+
+菜单「豆包识别 · 最准」。不是官方开放接口：协议从豆包输入法 Android 1.5.3 / PC 0.9.3.20 抓包、反编译来，笔记在 `xiaomi13\reverse\豆包ASR协议笔记.md`，准确率对比在 `xiaomi13\sandbox\asr-eval\结果.md`。
+
+- **设备号**：`log.snssdk.com/service/2/device_register/`，用这台手机的真实机型，自报豆包输入法 1.5.3（aid 401734）。存在偏好 `doubao_asr` 的 `device_id`，只注册一次；卸载就没了。选了豆包时后台注册（`ensureRegistered`），按下时还没有就当场注册。没选豆包的手机不注册。
+- **连接**：`wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws?aid=401734&device_id=…`，头 `proto-version: v2`。appKey 用客户端里写死的 `OrnqKvSSrs`（PC 版在用，Android dex 里也有；settings 下发的 `RTIHIRzbwS` 有并发 5 的限额）。不登录、不带 `x-tt-token`。
+- **一次按住 = 一个会话**：StartTask → StartSession（参数照官方客户端，不带 context；`deep_text_format = false`，免得整段被整理成列表、电脑上整段重打）→ TaskRequest（Concentus 编 20 ms 一包 Opus、32 kbps，字段 9 是序号）→ FinishSession。protobuf 手写。`results[0].text` 是全部文字，`is_interim = false` 且已发 FinishSession 就是最终结果。
+- **文字会回头改**（二遍识别）：`LocalPress.flush` 本来就按公共前缀退格重打，不用特别处理。
+- **退回本地**（`fallBack`）：没网（`ConnectivityManager`）、注册不上、3 秒内没开始会话、连接失败 / 中途关闭、TaskFailed / SessionFailed、发完 FinishSession 4 秒没最终结果。从按下起录到的声音全留在 `recorded`，退回时在锁里全部 `push` 给 `LocalAsr.Dictation(external = true)`，之后录到的也给它；本地从头识别，已经打到电脑上的字按差异退格重打。提示「……，改用本地识别」。选了豆包也照样预加载本地模型（约 300 MB 内存），退回时不用等加载。
+- **调试**：`debugWav` 在选了豆包时走豆包（`DoubaoAsr.Dictation` 的 wav 回放）。日志 `SuanNIAO` 里搜「豆包识别」。
 
 ## 目录
 
@@ -281,6 +298,39 @@ adb shell chmod -R 777 /sdcard/Android/data/dev.suanniao/files/models
 | `backups\` | 每天的自动备份 `config-auto-日期.json`（留 7 天），导入前的备份 |
 | `config.broken-时间.json` | 读坏的配置文件，原样留着 |
 
+## 本地模型另外下载（0.9.22 起）
+
+安装包从 166 MB 降到 35 MB。模型包只在换模型时发一次，平时发版不管它。
+
+- **模型包**：`tools/model-release.py build` 从 sherpa-onnx 的发布页下原始 tar.bz2（核对指纹），取四个文件（`encoder.int8.onnx`、`decoder.onnx`、`joiner.int8.onnx`、`tokens.txt`）打成 `x-asr-480ms.zip`
+  （固定时间戳，同样的文件打出来一字节不差；`--local` 用本机 `models\x-asr-480ms`），写 `android/app/src/main/assets/voice-model.json`：
+  名字、解开后的大小（169,227,953）、zip 的大小（129,093,284）和 SHA-256、GitHub / Gitee 的下载目录、Gitee 上拆成的几份（90 MiB 一份，两份）。App、`release.yml` 都读这个文件。
+- **发布**：`tools/model-release.py publish`。
+  - GitHub：SuanNIAO 仓库的发布 `model-x-asr-480ms`，标成预发布（GitHub 的 latest 不算预发布，两端检查更新不受影响；`release.yml` 找上一版时加了 `--exclude-pre-releases`）。
+  - Gitee：单独的仓库 `drhhhao_0/SuanNIAO-models`，发行版 `x-asr-480ms`，附件 `x-asr-480ms.zip.1`、`.2`。
+    不能放在 SuanNIAO 仓库：Gitee 的 `releases/download/latest/` 指最新建的发行版（两端检查更新读它），`gitee-sync.py` 还会删掉最近 3 个以外的发行版。
+  - 传完不带令牌下回来拼好核对 SHA-256。
+- **换模型**：改 `model-release.py` 里的 `NAME`、`SOURCE`、`FILES`（目录名一定要换，比如 `x-asr-480ms-v2`），build、publish，再发一版 App（`voice-model.json` 跟着进安装包）。
+- **手机端**（`ModelStore.kt`）：
+  - 什么时候下：菜单里点「本地识别 · 快」这一行（选它并下）或行尾「下载」（只下）；教程「语音识别用哪个」页选本地、或豆包卡片里勾「同时下载本地模型」；
+    豆包用不了又没有本地模型、选了本地却没下好时按语音键，提示卡上的「下载」。
+  - 怎么下：先 Gitee 几份按顺序接（Gitee 不认续传，断在哪份就重下那份），不行再从 GitHub 用 Range 续传；下到 `files/models/.download/<sha256>.part`，
+    空间要留够 zip 剩下的 + 解开的 + 32 MB。核对 SHA-256 → 解压到 `.<名字>.tmp`（只认平铺的安全文件名，加起来正好等于 size）→ 改名。
+  - 偏好 `model_wanted`：要过、没下完，下次打开 App 接着下（`resumeIfWanted`）；取消就删掉、不再记着。
+  - 回调都在主线程（`ModelStore.Listener`）：菜单行的进度条（`Overlays.Sheet.radio` 加了 `action` / `progress`，`Ui.ProgressLine`）、教程卡片、下完换上模型并提示。
+- **用哪个**（`VoiceEngine`，偏好 `asr_engine`：`doubao` / `system` / 模型目录名）：
+  - `MainActivity.migrateVoiceEngine`（每台手机一次，看有没有 `doubao_intro_shown`）：新装的设成 `doubao`；以前装过的（看过教程、选过电脑、选过引擎）维持原样，
+    没选过的记成本地模型（以前的默认），之后在窗口有焦点、没别的面板时提示一次「新增豆包识别」（`maybeIntroduceDoubao`，「去看看」打开菜单）。
+  - 选了本地但模型没下好：`VoiceButton.unavailable`，按下去只提示下载，不偷偷换成别的引擎。
+  - `doubao_told`：说过「录音会发到豆包」了（教程翻到那页、菜单里点豆包）。没说过（引导跳过了）就在第一次用豆包时提示一次（`tellDoubaoOnce`，「换」打开菜单）。
+  - `DoubaoAsr` 用不了又没有本地模型：`onDone` 的错误是 `DoubaoAsr.NO_LOCAL_MODEL`，`MainActivity` 换成带「下载」的提示卡。
+- **教程**：「语音输入」页的提示改成预告下一页；新页 `VoiceChoiceScene` + 两张 `VoiceCard`（豆包 / 本地），默认选好豆包，不拦着往后翻。
+- **更新**：`release.yml` 只打一个不带模型的安装包（超过 80 MB 报错），latest.json 的 `android.parts` 一份就是安装包本身；
+  `android.lite` 指向同一个文件，`model` 填 `voice-model.json` 的名字和大小——这是给 0.9.21 及以前的蒜鸟的：它们更新前会把自己安装包里的模型拷到手机存储，新版接着用。
+  新版 `Updater.choose()` 只在装着的安装包里带着模型（`-PbundleModel` 的调试包）时走 lite。`gitee-sync.py` 不重复传同一个文件。
+- **调试**：`--es debugModelBase http://127.0.0.1:8765/`（电脑上在 `models\dist` 里 `python -m http.server 8765`，再 `adb reverse tcp:8765 tcp:8765`）、`--ez debugModelStart true`（开始下）。
+- 实测（2026-11-03，小米 13，调试版，本机 http）：下 123 MB、核对、解压约 9 秒，加载 7.2 秒。
+
 ## 编译
 
 电脑端需要 Rust 和 VS C++ 生成工具。两个程序会生成在 `pc\target\release\`，桌面上的「蒜鸟」快捷方式指向这里。
@@ -309,14 +359,14 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 代码在 GitHub 公开仓库 `drhhhao/SuanNIAO`。推送到 `main` 以后，GitHub Actions（`.github/workflows/release.yml`）先看「电脑端版本 + 手机端版本」这一对发布过没有：
 
-- 没发布过：在 GitHub 的 Windows 机器上编电脑端、用 `suanniao-pack` 做安装包，在 Linux 机器上下载语音模型、编手机端正式版并签名，然后发一个 Release，名字像 `pc0.7.9-android0.9.8`，附带 `SuanNIAO-PC-0.7.9-Setup.exe`、`SuanNIAO-Android-0.9.8.apk` 和两端检查更新读的 `latest.json`。发布说明取 `CHANGELOG.md` 里从这一版到上一次发布之间的几段（中间没发布过的版本一起算）。
+- 没发布过：在 GitHub 的 Windows 机器上编电脑端、用 `suanniao-pack` 做安装包，在 Linux 机器上编手机端正式版（不带语音模型）并签名，然后发一个 Release，名字像 `pc0.7.9-android0.9.8`，附带 `SuanNIAO-PC-0.7.9-Setup.exe`、`SuanNIAO-Android-0.9.8.apk` 和两端检查更新读的 `latest.json`。发布说明取 `CHANGELOG.md` 里从这一版到上一次发布之间的几段（中间没发布过的版本一起算）。
 - 发布过：什么都不做。所以发新版就是改版本号、再推送。
 
 也可以在仓库网页的 Actions → 发版 → Run workflow 手动跑。
 
 - 电脑端在 GitHub 上编译时把 C 运行库静态链进 exe（`+crt-static`），别人的电脑没装 VC++ 运行库也能打开。
 - 手机正式版用发版密钥签名，和本机 debug 包的签名不一样，不能互相覆盖安装。
-- 下载的语音模型核对 SHA-256，换版本时 `release.yml` 里的地址和指纹要一起改；手机包里没带齐模型的四个文件就不发。
+- 手机安装包里有 `assets/models/` 或超过 80 MB 就不发（0.9.22 起不带模型）；语音模型包另外发，见「本地模型另外下载」。
 - 电脑端安装包没有代码签名，Windows 第一次会提示「Windows 已保护你的电脑」，发布说明里写了怎么点过去。
 
 ## 通信（蓝牙串口或局域网 TLS，每行一条 JSON，两种连接的消息一样）

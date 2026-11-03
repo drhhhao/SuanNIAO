@@ -46,6 +46,7 @@ class Overlays(private val host: FrameLayout) {
     private companion object {
         /** 「›」箭头的标记：刷新时两边都是箭头就不用换 */
         const val CHEVRON = "chevron"
+        const val PROGRESS = "progress"
     }
 
     private val modals = ArrayList<Modal>()
@@ -345,22 +346,54 @@ class Overlays(private val host: FrameLayout) {
             return t
         }
 
-        /** 单选的一行：左边一个圆点 */
-        fun radio(title: String, subtitle: String?, checked: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+        /**
+         * 单选的一行：左边一个圆点。action 是右边的一个小按钮（「下载」「取消」），点它做 onAction、不算选这一行；
+         * progress（0～1）在小字下面画一条进度条（本地模型下载中）
+         */
+        fun radio(
+            title: String, subtitle: String?, checked: Boolean, enabled: Boolean = true,
+            action: String? = null, onAction: (() -> Unit)? = null, progress: Float? = null, onClick: () -> Unit,
+        ) {
             lateinit var r: Ui.Radio
             val click = {
                 if (!r.checked) Ui.buzz(r, Ui.Buzz.TAP)
                 onClick()
             }
-            place("o", title, rowParams, make = {
+            val row = place("o", title, rowParams, make = {
                 r = Ui.Radio(context, palette).apply { this.checked = checked }
-                rowView(title, subtitle, enabled, leading = r, trailing = null, onClick = click)
+                rowView(title, subtitle, enabled, leading = r, trailing = action?.let(::smallButton), onClick = click)
             }) { old ->
-                r = (old.tag as RowParts).leading as Ui.Radio
+                val parts = old.tag as RowParts
+                if ((parts.trailing == null) != (action == null)) return@place false
+                r = parts.leading as Ui.Radio
                 if (r.checked != checked) r.checked = checked
+                (parts.trailing as? TextView)?.let { setIfChanged(it, action) }
                 updateRow(old, title, subtitle, enabled, click)
                 true
             }
+            val parts = row.tag as RowParts
+            (parts.trailing as? TextView)?.setOnClickListener {
+                Ui.buzz(it, Ui.Buzz.TAP)
+                onAction?.invoke()
+            }
+            var bar = parts.texts.findViewWithTag<Ui.ProgressLine>(PROGRESS)
+            if (progress == null) {
+                bar?.let(parts.texts::removeView)
+            } else {
+                if (bar == null) {
+                    bar = Ui.ProgressLine(context, palette).apply { tag = PROGRESS }
+                    parts.texts.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, dp(3f)).apply { topMargin = dp(7f) })
+                }
+                bar.fraction = progress
+            }
+        }
+
+        /** 行尾的小按钮：白底细边的胶囊 */
+        private fun smallButton(s: String) = text(s, 13f, 850, palette.fg).apply {
+            gravity = Gravity.CENTER
+            background = Ui.round(palette.tile, dpf(15f), Ui.hairline(context).toInt().coerceAtLeast(1), palette.line)
+            setPadding(dp(13f), dp(6f), dp(13f), dp(6f))
+            Ui.springy(this)
         }
 
         /** 调用方自己做的视图：每次都是新的，直接放进去（旧的那个在后面对行时删掉） */

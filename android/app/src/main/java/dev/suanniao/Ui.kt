@@ -310,4 +310,28 @@ object Ui {
             }
         }
     }
+
+    /** 细进度条：灰底上一段青柠绿（下载本地模型时） */
+    class ProgressLine(context: Context, private val palette: Palette) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val box = android.graphics.RectF()
+        var fraction = 0f
+            set(value) {
+                val v = value.coerceIn(0f, 1f)
+                if (field == v) return
+                field = v
+                invalidate()
+            }
+
+        override fun onDraw(canvas: Canvas) {
+            val r = height / 2f
+            paint.color = palette.line
+            box.set(0f, 0f, width.toFloat(), height.toFloat())
+            canvas.drawRoundRect(box, r, r, paint)
+            if (fraction <= 0f) return
+            paint.color = if (palette.dark) 0xFFB9EC6A.toInt() else 0xFF8FD43A.toInt()
+            box.set(0f, 0f, maxOf(height.toFloat(), width * fraction), height.toFloat())
+            canvas.drawRoundRect(box, r, r, paint)
+        }
+    }
 }

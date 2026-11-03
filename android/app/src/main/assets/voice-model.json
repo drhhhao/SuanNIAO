@@ -1,0 +1,23 @@
+{
+  "name": "x-asr-480ms",
+  "size": 169227953,
+  "file": "x-asr-480ms.zip",
+  "zipSize": 129093284,
+  "sha256": "e6ec6a7c43fce72813645504e7c1a57737b8dba0bff3c0095906a7e9d4c128c7",
+  "github": "https://github.com/drhhhao/SuanNIAO/releases/download/model-x-asr-480ms/",
+  "gitee": "https://gitee.com/drhhhao_0/SuanNIAO-models/releases/download/x-asr-480ms/",
+  "parts": [
+    {
+      "file": "x-asr-480ms.zip.1",
+      "size": 94371840
+    },
+    {
+      "file": "x-asr-480ms.zip.2",
+      "size": 34721444
+    }
+  ],
+  "source": {
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+    "sha256": "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74"
+  }
+}

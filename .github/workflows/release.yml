@@ -1,6 +1,7 @@
 # 发版：推送到 main 以后，如果「电脑端版本 + 手机端版本」这一对还没发布过，就在 GitHub 的机器上
 # 编译两端、打包，发一个 Release；版本号没变就什么都不做。所以发新版 = 改版本号 + 推送。
-# 手机端每一版有两个：完整安装包（带语音模型，第一次装用）和不带模型的更新包（-update.apk，App 里更新用）。
+# 手机端每一版一个安装包，不带语音模型（0.9.22 起；本地识别的模型在 App 里另外下，模型包只在换模型时用
+# tools/model-release.py 发一次，标签 model-<名字>，是「预发布」，不算 latest）。
 # Release 里还有一个 latest.json（两端的版本号、下载地址、大小、SHA-256、更新说明）和它的签名 latest.json.sig：
 # 两端的蒜鸟读 releases/latest/download/latest.json 看有没有新版本（pc/update、android Updater.kt）。
 # 推完就在本机跑 python tools/gitee-upload.py（等这里发完）同步一份到 Gitee（国内快，两端先找那边）：GitHub 的机器在国外，
@@ -105,17 +106,6 @@ jobs:
           if [ -z "$KEYSTORE_BASE64" ]; then echo "::error::仓库的加密变量里没有 SUANNIAO_KEYSTORE_BASE64"; exit 1; fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "SUANNIAO_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-      # 「快」那档语音模型（x-asr-480ms）打进安装包（见 android/app/build.gradle.kts）。
-      # 模型太大进不了仓库，从 sherpa-onnx 的发布页下载，核对指纹，只取要用的四个文件
-      - name: 下载语音模型
-        run: |
-          name=sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/model.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$name.tar.bz2"
-          echo "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74  $RUNNER_TEMP/model.tar.bz2" | sha256sum -c -
-          mkdir -p models/x-asr-480ms
-          tar xjf "$RUNNER_TEMP/model.tar.bz2" --strip-components=1 -C models/x-asr-480ms \
-            "$name/encoder.int8.onnx" "$name/decoder.onnx" "$name/joiner.int8.onnx" "$name/tokens.txt"
-          ls -l models/x-asr-480ms
       - name: 编译
         working-directory: android
         env:
@@ -128,28 +118,9 @@ jobs:
         run: |
           apk=android/app/build/outputs/apk/release/app-release.apk
           if [ ! -f "$apk" ]; then echo "::error::没生成签过名的 app-release.apk"; ls -R android/app/build/outputs/apk; exit 1; fi
-          if [ "$(unzip -l "$apk" | grep -c 'assets/models/x-asr-480ms/')" != 4 ]; then echo "::error::安装包里没带齐语音模型"; unzip -l "$apk" | grep assets/; exit 1; fi
+          if [ "$(unzip -l "$apk" | grep -c 'assets/models/')" != 0 ]; then echo "::error::安装包里不该有语音模型"; unzip -l "$apk" | grep assets/; exit 1; fi
+          if [ "$(stat -c %s "$apk")" -gt $((80 * 1024 * 1024)) ]; then echo "::error::安装包超过 80 MB，不对劲（Gitee 附件最多 100 MB）"; ls -l "$apk"; exit 1; fi
           cp "$apk" "SuanNIAO-Android-$VER.apk"
-      # 同一版再打一个不带语音模型的「更新包」（三十 MB 左右）：已经装着蒜鸟的手机在 App 里更新时只下它，
-      # 装之前蒜鸟把模型从现在的安装包里拷到手机存储（见 android/app/build.gradle.kts 的 noModel、Updater.kt）
-      - name: 编译更新包（不带语音模型）
-        working-directory: android
-        env:
-          SUANNIAO_KEYSTORE_PASSWORD: ${{ secrets.SUANNIAO_KEYSTORE_PASSWORD }}
-          SUANNIAO_KEY_ALIAS: suanniao
-        # 先删掉上一步打的完整安装包：打包是增量的，留着它的话，删掉的模型会在新文件里留成一百多 MB 的空洞
-        run: |
-          rm -f app/build/outputs/apk/release/app-release.apk
-          ./gradlew assembleRelease -PnoModel --no-daemon
-      - name: 改名（更新包）
-        env:
-          VER: ${{ needs.check.outputs.phone }}
-        run: |
-          apk=android/app/build/outputs/apk/release/app-release.apk
-          if [ "$(unzip -l "$apk" | grep -c 'assets/models/')" != 0 ]; then echo "::error::更新包里不该有语音模型"; unzip -l "$apk" | grep assets/; exit 1; fi
-          if [ "$(stat -c %s "$apk")" -gt $((80 * 1024 * 1024)) ]; then echo "::error::更新包超过 80 MB，不对劲（Gitee 附件最多 100 MB）"; ls -l "$apk"; exit 1; fi
-          cp "$apk" "SuanNIAO-Android-$VER-update.apk"
-          ls -l SuanNIAO-Android-*.apk
       - uses: actions/upload-artifact@v7
         with:
           name: android
@@ -177,7 +148,8 @@ jobs:
           UPDATE_KEY: ${{ secrets.SUANNIAO_UPDATE_KEY }}
         run: |
           if [ -z "$UPDATE_KEY" ]; then echo "::error::仓库的加密变量里没有 SUANNIAO_UPDATE_KEY（更新签名私钥）"; exit 1; fi
-          prev=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')
+          # 跳过预发布：语音模型包（model-<名字>）也是一个发布
+          prev=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
           # CHANGELOG.md 里从这一版往下、到上一次发布的那一版为止的几段：中间没发布过的版本（比如本机部署过的）一起算进来。
           # 每段的标题改成「#### 电脑端 X · 手机端 Y」；只有一段时不要标题
           stop=""
@@ -212,7 +184,6 @@ jobs:
                   notes["all"].append(text)
                   for side in sides:
                       notes[side].append(text)
-          import zipfile
           def asset(name, version, **extra):
               data = open(f"dist/{name}", "rb").read()
               url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
@@ -223,24 +194,19 @@ jobs:
               page=f"https://github.com/{repo}/releases/tag/{tag}", notes=notes["all"],
               pc=asset(f"SuanNIAO-PC-{pc}-Setup.exe", pc, notes=notes["pc"]),
               android=asset(f"SuanNIAO-Android-{phone}.apk", phone, code=code, notes=notes["android"]),
-              # Gitee 上同一版的下载地址（同名文件；手机安装包超过 Gitee 附件的 100 MB 上限，拆成 90 MB 一份的 parts）
+              # Gitee 上同一版的下载地址（同名文件；超过 Gitee 附件 100 MB 上限的拆成 90 MB 一份的 parts，现在的手机安装包一份就够）
               mirror=f"https://gitee.com/{gitee}/releases/download/{tag}/",
           )
-          # 不带模型的更新包：要手机上先有的模型（名字 = 完整安装包里 assets/models/ 下的目录名，大小 = 几个文件加起来）。
-          # 换了模型、目录名跟着换，手机上没有这个名字的模型就会自己改下完整安装包
-          with zipfile.ZipFile(f"dist/SuanNIAO-Android-{phone}.apk") as z:
-              model_files = [i for i in z.infolist() if i.filename.startswith("assets/models/") and not i.is_dir()]
-          model_names = {i.filename.split("/")[2] for i in model_files}
-          if len(model_names) != 1:
-              raise SystemExit(f"完整安装包里的语音模型不是正好一个：{model_names}")
-          model = dict(name=model_names.pop(), size=sum(i.file_size for i in model_files))
-          lite = asset(f"SuanNIAO-Android-{phone}-update.apk", phone, model=model)
+          # android.lite 给 0.9.21 及以前的蒜鸟用：它们手机上有模型（装着的完整安装包里带着）时下 lite，装之前把模型拷到手机存储，
+          # 新版从那里读。现在安装包本来就不带模型，lite 就是同一个文件；model 是 voice-model.json 里那个模型的名字和大小
+          spec = json.load(open("android/app/src/main/assets/voice-model.json", encoding="utf-8"))
+          lite = asset(f"SuanNIAO-Android-{phone}.apk", phone, model=dict(name=spec["name"], size=spec["size"]))
           del lite["version"]
           manifest["android"]["lite"] = lite
           chunk = 90 * 1024 * 1024
           size, name = manifest["android"]["size"], manifest["android"]["file"]
-          manifest["android"]["parts"] = [dict(file=f"{name}.{i + 1}", size=min(chunk, size - start))
-                                          for i, start in enumerate(range(0, size, chunk))]
+          manifest["android"]["parts"] = [dict(file=name, size=size)] if size <= chunk else \
+              [dict(file=f"{name}.{i + 1}", size=min(chunk, size - start)) for i, start in enumerate(range(0, size, chunk))]
           with open("dist/latest.json", "w", encoding="utf-8") as f:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
           PY
@@ -254,9 +220,8 @@ jobs:
           # 所以开头放两个写明「电脑版」「手机版」的下载链接，文件列表里也给每个文件加中文显示名（下面的 #标签）
           pc_file="SuanNIAO-PC-$PC-Setup.exe"
           phone_file="SuanNIAO-Android-$PHONE.apk"
-          lite_file="SuanNIAO-Android-$PHONE-update.apk"
           full_mb=$(( ($(stat -c %s "dist/$phone_file") + 524288) / 1048576 ))
-          lite_mb=$(( ($(stat -c %s "dist/$lite_file") + 524288) / 1048576 ))
+          model_mb=$(python3 -c "import json; print(round(json.load(open('android/app/src/main/assets/voice-model.json'))['zipSize'] / 1048576))")
           dl="https://github.com/$GH_REPO/releases/download/$TAG"
           {
             echo "## 下载"
@@ -269,21 +234,15 @@ jobs:
             echo "**电脑版**：双击安装，不用管理员权限，装好后开始菜单里有「蒜鸟」。"
             echo "Windows 提示「Windows 已保护你的电脑」时，点「更多信息」→「仍要运行」。装好以后有新版本时蒜鸟会自己提示，点「立即更新」就行，设置都会留着。"
             echo
-            echo "**手机版**：在手机上打开安装（只支持 64 位的安卓手机）。语音识别的模型已经在安装包里，装好就能用。"
+            echo "**手机版**：在手机上打开安装（只支持 64 位的安卓手机，约 $full_mb MB）。已经装着蒜鸟的不用来这里下：App 会提示有新版本，点「立即更新」就行。"
             echo
-            echo "**手机该下哪个**"
-            echo
-            echo "- **第一次装**（或者卸载过、要重装）：下上面的手机版安装包 \`$phone_file\`（完整版，约 $full_mb MB，带语音模型）。"
-            echo "- **已经装着蒜鸟**：不用来这里下。手机上的蒜鸟会提示有新版本，点「立即更新」，自动只下约 $lite_mb MB 的更新包，语音模型留在手机上，不用再下。"
-            echo "- 文件列表里的 \`$lite_file\` 就是这个更新包，给 App 里自动更新用：**不带语音模型，第一次装别下它**（装上以后本地语音识别用不了）。"
-            echo "- 换了语音模型的版本，更新说明里会写明；那一次蒜鸟会自动下完整安装包，不用另外操作。"
+            echo "**语音识别**：默认用豆包识别（要联网，录音会发到豆包识别，最准）。不想上传，在 App 的「⋯ → 语音识别」里选本地识别，蒜鸟会自己下载本地模型（约 $model_mb MB），装好以后不联网也能用。"
             echo
             if [ -n "$prev" ]; then echo "### 和上一版（$prev）比改了什么"; else echo "### 这一版有什么"; fi
             cat changes.md
           } > notes.md
           gh release create "$TAG" --target "$GITHUB_SHA" --title "蒜鸟 电脑端 $PC · 手机端 $PHONE" --notes-file notes.md \
             "dist/$pc_file#电脑版安装包（Windows 10 / 11）· $pc_file" \
-            "dist/$phone_file#手机版安装包（安卓，完整版，第一次装下这个）· $phone_file" \
-            "dist/$lite_file#手机版更新包（App 里自动更新用，不带语音模型，第一次装别下）· $lite_file" \
+            "dist/$phone_file#手机版安装包（安卓）· $phone_file" \
             "dist/latest.json#latest.json（自动更新用，不用下载）" \
             "dist/latest.json.sig#latest.json.sig（自动更新用，不用下载）"

@@ -38,7 +38,8 @@ import kotlin.math.sin
  * 连上后由界面问要不要发；说到一半断线也一样，已经打出去的留着，剩下的存起来。连上后绝不自动打进电脑。
  * 没连上时不能锁定。锁定后 20 秒没识别出字就自动结束。
  *
- * 两种识别：
+ * 三种识别：
+ * - 选了「豆包识别」（cloud）：联网识别（见 DoubaoAsr），用不了时自动退回 localModel；其余和本地识别一样
  * - 手机上装了本地模型（见 LocalAsr）就用它：全程不断麦，边说边出字、带标点，默认边说边往电脑上打字
  * - 没装就用系统语音识别（小米自带的「系统语音引擎」）：一句一句出结果、没有标点。
  *   手还按着（或锁定中）时引擎因为停顿结束了一段，就把这一段先发出去，马上接着听；
@@ -75,8 +76,14 @@ class VoiceButton(
             refresh()
         }
 
-    /** 本地识别用的模型；null = 用系统语音识别 */
+    /** 本地识别用的模型（选了豆包时是退回用的）；null 且没选豆包 = 用系统语音识别 */
     var localModel: LocalAsr.Model? = null
+    /** 用豆包云端识别（联网），用不了就退回 localModel */
+    var cloud = false
+    /** 现在说不了（选了本地识别、模型还没下好）：按下去只调它（让界面提示下载），不录音 */
+    var unavailable: (() -> Unit)? = null
+    /** 这次按住用的是豆包（界面第一次时提醒一句录音会发到豆包） */
+    var onCloudPress: (() -> Unit)? = null
     /** 本地识别时边说边往电脑上打字；false = 停顿一下（一句说完）再整句发 */
     var liveTyping = true
     /** 没连上电脑（待机时提示说的话会先存在手机上） */
@@ -242,8 +249,12 @@ class VoiceButton(
                     finish()
                     return true
                 }
+                unavailable?.let {
+                    it()
+                    return true
+                }
                 if (!hasMicPermission()) return true
-                if (localModel == null && !SpeechRecognizer.isRecognitionAvailable(context)) {
+                if (localModel == null && !cloud && !SpeechRecognizer.isRecognitionAvailable(context)) {
                     onNotice("手机上没有可用的语音识别服务")
                     return true
                 }
@@ -324,9 +335,10 @@ class VoiceButton(
     }
 
     private fun start() {
-        localModel?.let { model ->
+        if (cloud || localModel != null) {
+            if (cloud) onCloudPress?.invoke()
             // 上一次松手后可能还在收尾，新的一次照样马上开始录音，字等它发完再发
-            press = LocalPress(model, liveTyping, previous = press, offline = pressOffline).also { it.start() }
+            press = LocalPress(localModel, cloud, liveTyping, previous = press, offline = pressOffline).also { it.start() }
             refresh()
             return
         }
@@ -425,10 +437,11 @@ class VoiceButton(
 
     /** 调试用：把一段 wav 当成麦克风，按实际速度走一遍本地识别和往电脑上打字，放完自己结束。latch = 顺便显示成锁定的样子 */
     fun debugDictate(wav: File, latch: Boolean) {
-        val model = localModel ?: return onNotice("没有本地语音模型")
+        val model = localModel
+        if (model == null && !cloud) return onNotice("没有本地语音模型")
         pressOffline = !isConnected()
         idleStopped = false
-        press = LocalPress(model, liveTyping, previous = press, wav = wav, offline = pressOffline).also { it.start() }
+        press = LocalPress(model, cloud, liveTyping, previous = press, wav = wav, offline = pressOffline).also { it.start() }
         if (latch) {
             debugLatched = true
             latched = true
@@ -701,13 +714,16 @@ class VoiceButton(
      * offline：这次没连上电脑（或说到一半断了）：不再往电脑上发，剩下的字收尾后存到手机上。
      */
     private inner class LocalPress(
-        model: LocalAsr.Model,
+        model: LocalAsr.Model?,
+        cloud: Boolean,
         private val live: Boolean,
         private var previous: LocalPress?,
         wav: File? = null,
         private var offline: Boolean,
     ) : LocalAsr.Listener {
-        private val dictation = LocalAsr.Dictation(model, this, wav)
+        /** 豆包识别（用不了退回 model）或者本地模型 */
+        private val dictation: LocalAsr.Dictating =
+            if (cloud) DoubaoAsr.Dictation(context, model, this, wav) else LocalAsr.Dictation(model!!, this, wav)
         private val fromWav = wav != null
         private var next: LocalPress? = null
         /** 识别出的全部文字 / 其中已经发到电脑上的部分 */
@@ -723,7 +739,7 @@ class VoiceButton(
         /** 「说完一句再发」：停顿 pauseMs 没出新字，就把这一句发出去 */
         private val commit = Runnable { flush(last = false) }
         /** 模型隔一阵才出一次字（960ms 的模型约 1 秒一次），停顿要比这个间隔长出一截，不然话没说完就被一段段发出去 */
-        private val pauseMs = maxOf(SENTENCE_PAUSE_MS, LocalAsr.chunkMs(model) * 3 / 2)
+        private val pauseMs = maxOf(SENTENCE_PAUSE_MS, if (cloud || model == null) 0 else LocalAsr.chunkMs(model) * 3 / 2)
 
         val isOffline get() = offline
 
@@ -753,6 +769,11 @@ class VoiceButton(
 
         override fun onLevel(level: Float, clipped: Boolean) {
             if (press === this) setLevel(level, clipped)
+        }
+
+        /** 豆包用不了、改用本地了：告诉一声（已经打出去的字会按本地的结果改过来） */
+        override fun onFallback(reason: String) {
+            if (!cancelled) onNotice(reason)
         }
 
         override fun onText(text: String) {

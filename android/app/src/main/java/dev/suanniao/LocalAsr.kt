@@ -53,6 +53,17 @@ object LocalAsr {
         fun onText(text: String)
         /** 收尾完了：最终的全部文字（补好句末标点）；出了错 error 不为空 */
         fun onDone(text: String, error: String?)
+        /** 豆包识别用不了、改用本地模型了（见 DoubaoAsr）：reason 给用户看 */
+        fun onFallback(reason: String) {}
+    }
+
+    /** 一次按住（或锁定）的识别：本地的 Dictation 和豆包的 DoubaoAsr.Dictation 都是 */
+    interface Dictating {
+        fun start()
+        /** 说完了：停止录音，把剩下的识别完，结果从 onDone 回来 */
+        fun finish()
+        /** 不要了：停止录音，之后不再回调 */
+        fun cancel()
     }
 
     /** 安装包里放模型的目录（assets 下） */
@@ -286,29 +297,49 @@ object LocalAsr {
     /**
      * 录音和识别各一个线程：识别偶尔慢一点也不会丢音。模型还没加载好时录到的音先攒着，好了再一起识别。
      * 回调都在主线程。wav 不为空时（调试用）不录音，按实际速度把这个文件当麦克风输入，放完自己收尾。
+     * external = true 时也不录音：声音由别人用 push() 送进来、endInput() 收尾（豆包连不上时退回本地用，见 DoubaoAsr）。
      */
-    class Dictation(private val model: Model, private val listener: Listener, private val wav: File? = null) {
+    class Dictation(
+        private val model: Model,
+        private val listener: Listener,
+        private val wav: File? = null,
+        private val external: Boolean = false,
+    ) : Dictating {
         @Volatile private var stopping = false
         @Volatile private var cancelled = false
         @Volatile private var micError: String? = null
         private val queue = LinkedBlockingQueue<FloatArray>()
         private val end = FloatArray(0)
 
-        fun start() {
+        override fun start() {
             preload(model)
-            thread(name = "asr-mic", isDaemon = true) { if (wav != null) replay(wav) else record() }
+            if (!external) thread(name = "asr-mic", isDaemon = true) { if (wav != null) replay(wav) else record() }
             thread(name = "asr-decode", isDaemon = true) { decode() }
         }
 
-        /** 说完了：停止录音，把剩下的识别完，结果从 onDone 回来。 */
-        fun finish() {
+        /** external 时：送进一段声音（16 kHz，-1～1） */
+        fun push(chunk: FloatArray) {
+            if (external && !stopping) queue.put(chunk)
+        }
+
+        /** external 时：声音送完了（error = 录音出的错，没有就是 null） */
+        fun endInput(error: String?) {
+            if (!external || stopping) return
+            micError = error
             stopping = true
+            queue.put(end)
+        }
+
+        /** 说完了：停止录音，把剩下的识别完，结果从 onDone 回来。external 时等 endInput()。 */
+        override fun finish() {
+            if (!external) stopping = true
         }
 
         /** 不要了：停止录音，之后不再回调。 */
-        fun cancel() {
+        override fun cancel() {
             cancelled = true
             stopping = true
+            if (external) queue.put(end)
         }
 
         @SuppressLint("MissingPermission") // 按下时 VoiceButton 已经确认有麦克风权限

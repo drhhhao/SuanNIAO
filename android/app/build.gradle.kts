@@ -13,8 +13,8 @@ android {
         applicationId = "dev.suanniao"
         minSdk = 28
         targetSdk = 35
-        versionCode = 36
-        versionName = "0.9.21"
+        versionCode = 37
+        versionName = "0.9.22"
         // 只给 64 位 ARM 手机用，本地语音识别的原生库只打这一种，安装包小很多
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -62,12 +62,9 @@ kotlin {
     }
 }
 
-// 正式版安装包里带上「快」那档语音模型（x-asr-480ms），装好就能用，不用另外下载。
-// 模型在仓库外面的 ../models/ 里（太大，进不了 GitHub），发版时 release.yml 先把它下载好。
-// 本机打的 debug 包默认不带（装得快），要带就加 -PbundleModel。
-// -PnoModel：不带模型的「更新包」（发版时和完整安装包各打一个）。已经装着蒜鸟的手机在 App 里更新时只下它：
-// 装之前蒜鸟先把模型从现在的安装包里拷到手机存储（Updater / LocalAsr.copyBundled），以后更新不用再下模型。
-// 换模型时目录名一定要跟着换（比如 x-asr-480ms-v2）：手机上没有这个名字的模型，就会自动改下完整安装包。
+// 0.9.22 起安装包不带语音模型（App 里要用本地识别时另外下载，见 ModelStore、tools/model-release.py），正式版、调试版都一样。
+// 本机测「安装包里带着模型」的老路子（以前的完整安装包、更新前拷模型）可以加 -PbundleModel：
+// 把仓库外面 ../models/x-asr-480ms 里的四个文件打进 assets 的 models/ 下。
 val bundledModel = rootProject.file("../models/x-asr-480ms")
 val bundledModelFiles = listOf("encoder.int8.onnx", "decoder.onnx", "joiner.int8.onnx", "tokens.txt")
 
@@ -90,8 +87,7 @@ abstract class StageModel : DefaultTask() {
 
 androidComponents {
     onVariants { variant ->
-        if (providers.gradleProperty("noModel").isPresent) return@onVariants
-        if (variant.buildType != "release" && !providers.gradleProperty("bundleModel").isPresent) return@onVariants
+        if (!providers.gradleProperty("bundleModel").isPresent) return@onVariants
         val stage = tasks.register<StageModel>("stage${variant.name.replaceFirstChar { it.uppercase() }}Model") {
             modelName.set(bundledModel.name)
             modelFiles.from(bundledModelFiles.map { bundledModel.resolve(it) })
@@ -108,6 +104,10 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     // 扫码库申请相机权限时用到（ActivityCompat / ContextCompat）。只要它本身：带上依赖会多出协程、lifecycle 等好几 MB
     implementation("androidx.core:core:1.13.1") { isTransitive = false }
+    // 豆包云端识别（DoubaoAsr.kt）：WebSocket 连识别服务、注册设备号
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 豆包识别要 Opus 编码的声音：纯 Java 的 Opus 编码器（libopus 的移植），不带 .so
+    implementation("io.github.jaredmdobson:concentus:1.0.2")
     // 电脑上跑的单元测试（./gradlew testDebugUnitTest）：不进安装包。org.json 用真的，android.jar 里的只是空壳
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

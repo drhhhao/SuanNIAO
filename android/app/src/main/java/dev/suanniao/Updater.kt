@@ -388,15 +388,16 @@ class Updater(private val host: Host, private val overlays: Overlays) {
     }
 
     /**
-     * 下哪个：新版要的模型手机上有（装着的安装包里带着，或者手机存储里有完整的一份），就下不带模型的更新包；
-     * 没有（换了模型、手机存储里那份被删了）或者拷模型失败过，就下完整安装包
+     * 下哪个。0.9.22 起正式版的安装包都不带模型（模型在 App 里另外下，见 ModelStore），latest.json 里的 lite 和完整的是同一个文件，
+     * 留着 lite 是给以前的版本用的：它们更新前会把自己安装包里的模型拷到手机存储。这一版起只有装着的安装包里带着模型
+     * （自己编的 -PbundleModel 调试包）才走 lite：装之前先把模型拷出来，免得更新完没了；拷失败过就下完整的
      */
     private fun choose(full: Info): Info {
         val lite = full.lite ?: return full
         val need = lite.needs ?: return full
         if (liteFailed == lite.sha256) return full
-        val have = runCatching { LocalAsr.hasLocal(app, need.name, need.size) || LocalAsr.isBundled(app, need.name) }.getOrDefault(false)
-        return if (have) lite else full
+        val bundled = runCatching { LocalAsr.isBundled(app, need.name) }.getOrDefault(false)
+        return if (bundled) lite else full
     }
 
     /** 自己查到的新版本能不能弹：没跳过这一版，也不在「以后再说」的一天里 */

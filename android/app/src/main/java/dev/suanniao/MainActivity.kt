@@ -228,6 +228,9 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         applyConfig(force = true)
         Computers.listen(computersChanged)
         updatePcButton()
+        migrateVoiceEngine()
+        ModelStore.addListener(modelListener)
+        ModelStore.resumeIfWanted(this) // 上次要下本地模型、没下完：接着下
         if (savedAddress() == null && !setup.tutorialSeen) main.post { setup.showOnboarding() }
         handleDebugIntent(intent)
         handleLinkIntent(intent)
@@ -240,6 +243,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         applyVoiceSettings() // 回到前台：模型如果在后台被释放了，重新加载
         scheduleDim()
         updater.onForeground() // 开着自动检查、离上次够久了：过几秒看一眼有没有新版本
+        main.postDelayed({ maybeIntroduceDoubao() }, 2500)
     }
 
     override fun onResume() {
@@ -257,6 +261,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) offerClipboard()
+        if (hasFocus) main.postDelayed({ maybeIntroduceDoubao() }, 1500) // 锁屏时打开的：解锁看到了再说
     }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener { offerClipboard() }
@@ -278,6 +283,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     override fun onDestroy() {
         Computers.unlisten(computersChanged)
+        ModelStore.removeListener(modelListener)
         main.removeCallbacks(switchTimeout)
         btPair.cancel()
         reusable.values.forEach { (it as? VoiceButton)?.release() }
@@ -297,6 +303,8 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
      *   adb shell am start -n dev.suanniao/.MainActivity -f 0x20000000 --es debugWav <wav 路径>
      * - debugOnboarding、debugGuide、debugMenu：打开引导、手势说明、⋯ 菜单
      * - debugTutorial：从第 N 页打开使用教程（从 0 数，不算第一次打开）
+     * - debugModelStart：开始下本地模型（同菜单里点「下载」）
+     * - debugModelBase：本地模型从这个地址下（http://127.0.0.1:8765/ 这样以 / 结尾，后面接 voice-model.json 里的文件名）
      * - debugDimMs：闲置多久调暗屏幕（毫秒）
      * - debugConfigFile：临时套用手机上的一份配置（测语音输入框这类真实配置里没有的模块）
      * - debugUpdateUrl：检查更新改用这个地址的 latest.json（空字符串 = 换回 GitHub），马上查一次。
@@ -311,6 +319,9 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
             reusable.values.filterIsInstance<VoiceButton>().firstOrNull()?.debugDictate(File(wav), intent.getBooleanExtra("debugLatch", false))
         }
         if (intent.getBooleanExtra("debugOnboarding", false)) main.post { setup.showOnboarding() }
+        // 本地模型改从这里下（文件名照旧；空字符串 = 换回 Gitee / GitHub）。电脑上 http 服务 + adb reverse，同 debugUpdateUrl
+        intent.getStringExtra("debugModelBase")?.let { ModelStore.debugBase = it.ifEmpty { null } }
+        if (intent.getBooleanExtra("debugModelStart", false)) main.post { startModelDownload() }
         intent.getIntExtra("debugTutorial", -1).takeIf { it >= 0 }?.let { page -> main.post { setup.showTutorial(page) } }
         if (intent.getBooleanExtra("debugGuide", false)) main.post { showGestureGuide() }
         if (intent.getBooleanExtra("debugMenu", false)) main.post { showMenu() }
@@ -1249,7 +1260,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         onSend = { text -> sendText(text) },
         onTyping = { delete, insert, last -> typeLive(delete, insert, last) },
         onStash = { text -> stash(text) },
-        onNotice = { msg -> say(msg) },
+        onNotice = { msg -> if (msg == DoubaoAsr.NO_LOCAL_MODEL) doubaoDown() else say(msg) },
         onLatch = { on -> showRecPill(on) },
         onIdle = {
             scheduleDim()
@@ -1699,17 +1710,47 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         }
 
         section("语音识别")
+        val engine = VoiceEngine.get(this@MainActivity)
         val models = LocalAsr.models(this@MainActivity)
         val model = chosenModel()
+        radio("豆包识别 · 最准", if (models.isNotEmpty()) "联网 · 没网自动用本地" else "联网 · 录音发到豆包", engine == VoiceEngine.DOUBAO) {
+            prefs.edit().putBoolean(VoiceEngine.KEY_TOLD, true).apply()
+            chooseAsr(VoiceEngine.DOUBAO)
+            s.refresh()
+        }
         models.forEach { m ->
-            radio(modelTitle(m), modelSubtitle(m), m == model) {
+            radio(modelTitle(m), modelSubtitle(m), VoiceEngine.isLocal(engine) && m == model) {
                 chooseAsr(m.name)
                 s.refresh()
             }
         }
-        if (models.isEmpty()) row("本地识别", "没有语音模型：去网页下完整安装包", enabled = false, trailing = null, onClick = null)
-        radio("系统引擎（联网，无标点）", "手机自带，一句一句出字", model == null) {
-            chooseAsr(ASR_SYSTEM)
+        // 本地模型（快）还没下：点这一行 = 选它并开始下；点「下载」= 只下（还用豆包，没网时退回它）
+        val spec = runCatching { ModelStore.spec(this@MainActivity) }.getOrNull()
+        if (spec != null && models.none { it.name == spec.name }) {
+            val busy = ModelStore.downloading
+            val err = ModelStore.error
+            radio(
+                "本地识别 · 快",
+                when {
+                    busy -> ModelStore.progressText(this@MainActivity)
+                    err != null -> "没下成：$err"
+                    else -> "没下载 · ${ModelStore.sizeText(this@MainActivity)}"
+                },
+                engine == spec.name,
+                action = if (busy) "取消" else if (err != null) "重试" else "下载",
+                onAction = {
+                    if (ModelStore.downloading) ModelStore.cancel(this@MainActivity) else startModelDownload()
+                    s.refresh()
+                },
+                progress = if (busy) ModelStore.percent(this@MainActivity) / 100f else null,
+            ) {
+                chooseAsr(spec.name)
+                startModelDownload()
+                s.refresh()
+            }
+        }
+        radio("系统引擎（联网，无标点）", "手机自带，一句一句出字", engine == VoiceEngine.SYSTEM) {
+            chooseAsr(VoiceEngine.SYSTEM)
             s.refresh()
         }
         toggle("边说边打字", "说一段打一段，关掉就整句发", prefs.getBoolean(KEY_LIVE_TYPING, true)) { on ->
@@ -1774,7 +1815,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     private fun modelTitle(m: LocalAsr.Model) = when {
-        "480" in m.name -> "本地识别 · 快（推荐）"
+        "480" in m.name -> "本地识别 · 快"
         "960" in m.name -> "本地识别 · 更准"
         else -> "本地识别 · ${m.name}"
     }
@@ -2142,30 +2183,125 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     // ───────── 语音识别设置 ─────────
 
-    /** 语音按钮用哪个识别：选过的本地模型（没选过就用装好的，480ms 的优先）；null = 系统语音引擎 */
+    /**
+     * 0.9.22 起新装的默认用豆包（引导里「语音识别用哪个」那页说清楚录音会发到豆包，也能当场换成本地）。
+     * 以前装过的维持原样：没选过的记成本地模型（以前默认就是它，更新时模型已经拷到了手机存储），
+     * 之后找个空当说一声有了豆包识别（maybeIntroduceDoubao）。每台手机只做一次
+     */
+    private fun migrateVoiceEngine() {
+        if (prefs.contains(KEY_DOUBAO_INTRO)) return
+        val existing = prefs.contains(VoiceEngine.KEY) || setup.tutorialSeen || savedAddress() != null || Computers.load(this).list.isNotEmpty()
+        val e = prefs.edit()
+        if (existing) {
+            if (!prefs.contains(VoiceEngine.KEY)) {
+                val m = LocalAsr.models(this)
+                val name = (m.firstOrNull { "480" in it.name } ?: m.firstOrNull())?.name ?: runCatching { ModelStore.spec(this).name }.getOrNull()
+                e.putString(VoiceEngine.KEY, name ?: VoiceEngine.SYSTEM)
+            }
+            e.putBoolean(KEY_DOUBAO_INTRO, false)
+        } else {
+            e.putString(VoiceEngine.KEY, VoiceEngine.DOUBAO).putBoolean(KEY_DOUBAO_INTRO, true)
+        }
+        e.apply()
+    }
+
+    /** 老用户更新后说一声有了豆包识别（只一次）：没别的面板开着、没在说话时 */
+    private fun maybeIntroduceDoubao() {
+        if (prefs.getBoolean(KEY_DOUBAO_INTRO, true) || isFinishing || !hasWindowFocus() || setup.onboardingOpen || overlays.isOpen || anyVoiceBusy()) return
+        prefs.edit().putBoolean(KEY_DOUBAO_INTRO, true).apply()
+        overlays.notice("新增「豆包识别」：联网识别，最准，口音、方言都认得。要用就在「⋯」里选", action = "去看看", ms = 9000) { showMenu() }
+    }
+
+    /** 用着豆包、却没看过「录音会发到豆包」（引导跳过了）：第一次说话时说一声 */
+    private fun tellDoubaoOnce() {
+        if (prefs.getBoolean(VoiceEngine.KEY_TOLD, false)) return
+        prefs.edit().putBoolean(VoiceEngine.KEY_TOLD, true).apply()
+        overlays.notice("语音会联网发到豆包识别。不想上传，可以换成本地识别", action = "换", ms = 8000) { showMenu() }
+    }
+
+    /** 开始下本地模型（菜单、提示里的「下载」） */
+    private fun startModelDownload() {
+        if (ModelStore.installed(this) || ModelStore.downloading) return
+        ModelStore.start(this)
+        say("开始下载本地模型（${ModelStore.sizeText(this)}），下好会告诉你" + if (ModelStore.metered(this)) "；正在用流量" else "")
+    }
+
+    /** 选了本地识别、模型还没下好时按了语音键 */
+    private fun explainModelMissing() {
+        if (ModelStore.downloading) say("本地模型还在下载（${ModelStore.percent(this)}%），下好就能说")
+        else overlays.notice("本地识别要先下载模型（${ModelStore.sizeText(this)}）", action = "下载") { startModelDownload() }
+    }
+
+    /** 豆包用不了、手机上也没有本地模型 */
+    private fun doubaoDown() {
+        if (ModelStore.downloading) say("豆包连不上；本地模型还在下载（${ModelStore.percent(this)}%）")
+        else overlays.notice("豆包连不上。下载本地模型，没网也能说", action = "下载") { startModelDownload() }
+    }
+
+    private var modelWasBusy = false
+
+    /** 本地模型下载的进度、结果：菜单跟着变，下完了换上它、说一声 */
+    private val modelListener = ModelStore.Listener {
+        menuSheet?.refresh()
+        val busy = ModelStore.downloading
+        if (modelWasBusy && !busy) {
+            val err = ModelStore.error
+            when {
+                ModelStore.installed(this) -> {
+                    applyVoiceSettings()
+                    say(if (cloudChosen()) "本地模型装好了，没网时自动用它" else "本地模型装好了，可以说话了")
+                }
+                err != null -> overlays.notice("本地模型没下成：$err", action = "重试") { startModelDownload() }
+            }
+        }
+        modelWasBusy = busy
+    }
+
+    /**
+     * 语音按钮用哪个本地模型：选了本地的就是那个（没有就换个装着的，都没有是 null = 还没下好）；
+     * 选了豆包时是退回用的（480ms 的优先：出字快）；选了系统引擎是 null
+     */
     private fun chosenModel(): LocalAsr.Model? {
-        val chosen = prefs.getString(KEY_ASR, null)
-        if (chosen == ASR_SYSTEM) return null
+        val chosen = VoiceEngine.get(this)
+        if (chosen == VoiceEngine.SYSTEM) return null
         val models = LocalAsr.models(this)
         return models.firstOrNull { it.name == chosen } ?: models.firstOrNull { "480" in it.name } ?: models.firstOrNull()
     }
 
+    /** 选了「豆包识别 · 最准」 */
+    private fun cloudChosen() = VoiceEngine.get(this) == VoiceEngine.DOUBAO
+
     private fun chooseAsr(name: String) {
-        prefs.edit().putString(KEY_ASR, name).apply()
+        VoiceEngine.set(this, name)
         applyVoiceSettings()
+    }
+
+    override fun voiceEngineChanged() {
+        applyVoiceSettings()
+        menuSheet?.refresh()
     }
 
     /** 把识别设置交给语音按钮；用本地模型就提前在后台加载好 */
     private fun applyVoiceSettings() {
         val buttons = reusable.values.filterIsInstance<VoiceButton>()
         if (buttons.isEmpty()) return
+        val engine = VoiceEngine.get(this)
         val model = chosenModel()
+        val cloud = engine == VoiceEngine.DOUBAO
+        // 选了本地、模型还没下好：按下去提示下载（不偷偷换成别的引擎）
+        val missing = VoiceEngine.isLocal(engine) && model == null
         val live = prefs.getBoolean(KEY_LIVE_TYPING, true)
         buttons.forEach {
             it.localModel = model
+            it.cloud = cloud
             it.liveTyping = live
+            it.unavailable = if (missing) ({ explainModelMissing() }) else null
+            it.onCloudPress = { tellDoubaoOnce() }
         }
+        // 选了豆包也把本地模型加载好：没网、连不上时马上退回本地
         if (model != null) LocalAsr.preload(model) else LocalAsr.unload()
+        // 每台手机选了豆包后自动注册一个设备号、存在本机（只注册一次）
+        if (cloud) DoubaoAsr.ensureRegistered(this)
     }
 
     private fun anyVoiceBusy() = reusable.values.any { (it as? VoiceButton)?.isBusy() == true }
@@ -2534,9 +2670,8 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     companion object {
         private const val KEY_PAGE = "page_index"
-        /** 语音识别用哪个：本地模型的目录名，或 ASR_SYSTEM */
-        private const val KEY_ASR = "asr_engine"
-        private const val ASR_SYSTEM = "system"
+        /** 说过有豆包识别了（老用户更新后说一次；新装的不用说，引导里有）。没有这个键 = 还没做过 migrateVoiceEngine */
+        private const val KEY_DOUBAO_INTRO = "doubao_intro_shown"
         private const val KEY_LIVE_TYPING = "live_typing"
         /** 没发出去的语音文字 */
         private const val KEY_PENDING_TEXT = "pending_text"
