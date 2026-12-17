@@ -22,7 +22,7 @@ import kotlin.math.roundToInt
  * 本地识别模型的下载（0.9.22 起安装包不带模型）：选了「本地识别」、勾了「同时下载本地模型」、豆包用不了时点「下载」，
  * 都走这里。模型打成一个 zip（见 tools/model-release.py），描述在 assets/voice-model.json：
  * 先从 Gitee 下（国内快；那边拆成了几份，按顺序接起来），不行再从 GitHub 下（用 Range 续传）；
- * 下完核对 SHA-256，解压到 LocalAsr.modelsRoot 下的 .<名字>.tmp，几个文件加起来正好是 size 字节才改名成 <名字>，
+ * 下完核对 SHA-256（Gitee 那份核对不过就从 GitHub 整个重下），解压到下载目录，几个文件加起来正好是 size 字节才搬成 models/<名字>，
  * 之后 LocalAsr.models() 就能看到它。
  *
  * 用户要过（wanted）就记着：下到一半 App 被关了，下次打开接着下（下了的部分留着）。取消了就不再记着、删掉下了的部分。
@@ -59,12 +59,12 @@ object ModelStore {
     private class Job {
         @Volatile var cancelled = false
         @Volatile var conn: HttpURLConnection? = null
+        @Volatile var done = 0L
     }
-    private var job: Job? = null
+    @Volatile private var job: Job? = null
 
     /** 下了多少字节（zip 的），给进度条用 */
-    @Volatile var done = 0L
-        private set
+    val done get() = job?.done ?: 0L
     /** 下完了正在核对、解压 */
     @Volatile var unpacking = false
         private set
@@ -139,19 +139,28 @@ object ModelStore {
         job = j
         changed()
         thread(name = "model-download", isDaemon = true) {
-            val why = try {
-                fetch(app, j)
-                null
-            } catch (e: Cancelled) {
-                null
-            } catch (e: Failure) {
-                e.message
-            } catch (e: Exception) {
-                Log.w(TAG, "本地模型没下成", e)
-                if (offline(app)) "没有网络，联网后再下" else "没下成，过一会儿再试"
+            // 一次只有一个线程动下载目录：取消后马上又点下载，新的一次等旧的收拾完（删掉下了的部分）再开始
+            val why = synchronized(fetchLock) {
+                try {
+                    fetch(app, j)
+                    null
+                } catch (e: Cancelled) {
+                    null
+                } catch (e: Failure) {
+                    e.message
+                } catch (e: Exception) {
+                    if (!j.cancelled) Log.w(TAG, "本地模型没下成", e)
+                    if (offline(app)) "没有网络，联网后再下" else "没下成，过一会儿再试"
+                } finally {
+                    if (j.cancelled) runCatching { workDir(app).deleteRecursively() }
+                }
             }
             main.post {
-                if (job !== j) return@post
+                // 取消了：界面早就不显示下载了；只是取消前刚好装完的话，刷新一下让菜单看到装好的模型
+                if (job !== j) {
+                    if (job == null) changed()
+                    return@post
+                }
                 job = null
                 unpacking = false
                 if (!j.cancelled) {
@@ -169,13 +178,16 @@ object ModelStore {
         app.getSharedPreferences(LinkService.PREFS, Context.MODE_PRIVATE).edit().remove(KEY_WANTED).apply()
         val j = job ?: return
         j.cancelled = true
-        runCatching { j.conn?.disconnect() }
+        // 断开连接放后台线程，不阻塞主线程
+        thread(name = "model-cancel", isDaemon = true) { runCatching { j.conn?.disconnect() } }
         job = null
-        done = 0
         error = null
-        thread(isDaemon = true) { Thread.sleep(300); workDir(app).deleteRecursively() }
+        unpacking = false
+        // 下了的部分由下载线程自己删（它停下来以后，见 start）
         changed()
     }
+
+    private val fetchLock = Any()
 
     private class Failure(message: String) : Exception(message)
     private class Cancelled : Exception()
@@ -191,25 +203,40 @@ object ModelStore {
         if (part.length() > s.zipSize) part.delete()
         val need = (s.zipSize - part.length()) + s.size + SPARE_BYTES
         if (dir.usableSpace < need) throw Failure("手机存储空间不够：还要大约 ${(need / 1048576.0).roundToInt()} MB")
-        done = part.length()
+        j.done = part.length()
+        val base = debugBase
+        var fromGitee = false
         if (part.length() < s.zipSize) {
-            val base = debugBase
             if (base != null) pull(j, part, base + s.file, s.zipSize)
-            else if (!pullParts(j, part, s)) pull(j, part, s.github + s.file, s.zipSize)
+            else if (pullParts(j, part, s)) fromGitee = true
+            else pull(j, part, s.github + s.file, s.zipSize)
         }
         if (j.cancelled) throw Cancelled()
         unpacking = true
         main.post { if (job === j) changed() }
-        if (sha256(part) != s.sha256) {
+        if (sha256(j, part) != s.sha256) {
             part.delete()
-            throw Failure("下的模型核对没过，已删掉，再试一次")
+            // Gitee 上那份坏了（或者半路被改了）：别每次重试都从它下，这次直接从 GitHub 整个重下
+            if (!fromGitee) throw Failure("下的模型核对没过，已删掉，再试一次")
+            Log.w(TAG, "从 Gitee 下的模型核对没过，改从 GitHub 重下")
+            unpacking = false
+            j.done = 0
+            main.post { if (job === j) changed() }
+            pull(j, part, s.github + s.file, s.zipSize)
+            if (j.cancelled) throw Cancelled()
+            unpacking = true
+            main.post { if (job === j) changed() }
+            if (sha256(j, part) != s.sha256) {
+                part.delete()
+                throw Failure("下的模型核对没过，已删掉，再试一次")
+            }
         }
         unzip(app, j, part, s)
         part.delete()
         Log.i(TAG, "本地模型下好了：${s.name}")
     }
 
-    /** Gitee：按顺序下几份接在 part 后面；Gitee 不认续传，下了一半的那份截掉重下。下成了 true，不行 false（接着从 GitHub 下） */
+    /** Gitee：按顺序下几份接在 part 后面；单片抖动最多重试 2 次，仍不行再改走 GitHub */
     private fun pullParts(j: Job, part: File, s: Spec): Boolean {
         var start = 0L
         var next = 0
@@ -217,17 +244,33 @@ object ModelStore {
         return try {
             for (i in next until s.parts.size) {
                 val p = s.parts[i]
-                RandomAccessFile(part, "rw").use { it.setLength(start) }
-                done = start
-                val c = open(j, s.gitee + p.file, 0)
-                try {
-                    if (c.responseCode != HttpURLConnection.HTTP_OK) throw IOException("Gitee 返回 ${c.responseCode}")
-                    if (c.contentLengthLong >= 0 && c.contentLengthLong != p.size) throw IOException("Gitee 上 ${p.file} 的大小对不上")
-                    save(j, c, part, append = true, from = start, end = start + p.size)
-                } finally {
-                    j.conn = null
-                    c.disconnect()
+                var lastErr: Exception? = null
+                var ok = false
+                for (attempt in 0..2) {
+                    if (j.cancelled) throw Cancelled()
+                    try {
+                        RandomAccessFile(part, "rw").use { it.setLength(start) }
+                        j.done = start
+                        val c = open(j, s.gitee + p.file, 0)
+                        try {
+                            if (c.responseCode != HttpURLConnection.HTTP_OK) throw IOException("Gitee 返回 ${c.responseCode}")
+                            if (c.contentLengthLong >= 0 && c.contentLengthLong != p.size) throw IOException("Gitee 上 ${p.file} 的大小对不上")
+                            save(j, c, part, append = true, from = start, end = start + p.size)
+                        } finally {
+                            j.conn = null
+                            c.disconnect()
+                        }
+                        ok = true
+                        break
+                    } catch (e: Cancelled) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (j.cancelled) throw Cancelled()
+                        lastErr = e
+                        if (attempt < 2) Thread.sleep(500)
+                    }
                 }
+                if (!ok) throw lastErr ?: IOException("Gitee 下载失败")
                 start += p.size
             }
             true
@@ -241,7 +284,7 @@ object ModelStore {
         }
     }
 
-    /** 从 part 现有的长度接着下；服务器不认续传就从头下 */
+    /** 从 part 现有的长度接着下；服务器不认续传就从头下，206 续传必须核对 Content-Range */
     private fun pull(j: Job, part: File, url: String, size: Long) {
         var have = part.length()
         var c = open(j, url, have)
@@ -253,12 +296,19 @@ object ModelStore {
                 c = open(j, url, 0)
             }
             val append = when (val code = c.responseCode) {
-                HttpURLConnection.HTTP_PARTIAL -> have > 0
+                HttpURLConnection.HTTP_PARTIAL -> {
+                    if (have <= 0 || rangeStart(c.getHeaderField("Content-Range")) != have) {
+                        part.delete()
+                        throw IOException("续传位置对不上")
+                    }
+                    true
+                }
                 HttpURLConnection.HTTP_OK -> false
                 HttpURLConnection.HTTP_NOT_FOUND -> throw Failure("下载地址找不到模型（404），过一会儿再试")
                 else -> throw Failure("下载失败：服务器返回 $code，过一会儿再试")
             }
             if (!append) have = 0
+            j.done = have
             if (c.contentLengthLong >= 0 && have + c.contentLengthLong != size) throw Failure("模型的大小对不上，过一会儿再试")
             save(j, c, part, append, from = have, end = size)
         } finally {
@@ -268,16 +318,29 @@ object ModelStore {
     }
 
     private fun open(j: Job, url: String, from: Long): HttpURLConnection {
-        if (j.cancelled) throw Cancelled()
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 15_000
-        c.readTimeout = 30_000
-        c.useCaches = false
-        c.setRequestProperty("User-Agent", "SuanNIAO-Android/${BuildConfig.VERSION_NAME}")
-        c.setRequestProperty("Accept-Encoding", "identity")
-        if (from > 0) c.setRequestProperty("Range", "bytes=$from-")
-        j.conn = c
-        return c
+        val allowDebug = BuildConfig.DEBUG && debugBase != null
+        var u = URL(url)
+        repeat(MAX_HOPS) {
+            if (j.cancelled) throw Cancelled()
+            if (!allowedUrl(u, allowDebug)) throw Failure("下载地址不在允许的域名上（${u.host}）")
+            val c = u.openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 15_000
+            c.readTimeout = 30_000
+            c.useCaches = false
+            c.setRequestProperty("User-Agent", "SuanNIAO-Android/${BuildConfig.VERSION_NAME}")
+            c.setRequestProperty("Accept-Encoding", "identity")
+            if (from > 0) c.setRequestProperty("Range", "bytes=$from-")
+            j.conn = c
+            val code = c.responseCode
+            if (code !in REDIRECTS) return c
+            val next = c.getHeaderField("Location")
+            j.conn = null
+            c.disconnect()
+            if (next.isNullOrBlank()) throw IOException("服务器返回 $code")
+            u = URL(u, next)
+        }
+        throw IOException("跳转太多次")
     }
 
     private fun save(j: Job, c: HttpURLConnection, part: File, append: Boolean, from: Long, end: Long) {
@@ -293,7 +356,7 @@ object ModelStore {
                     if (have + n > end) throw Failure("模型比说好的大，没要")
                     out.write(buf, 0, n)
                     have += n
-                    done = have
+                    j.done = have
                     val now = SystemClock.uptimeMillis()
                     if (now - shownAt >= 250) {
                         shownAt = now
@@ -305,10 +368,13 @@ object ModelStore {
         if (have != end) throw IOException("没下完")
     }
 
-    /** 解压到 .<名字>.tmp，只认平铺的文件名；加起来正好 size 才改名成 <名字> */
+    /**
+     * 解压到下载目录里的 <名字>，只认平铺的文件名；加起来正好 size 才搬成 models/<名字>。
+     * 不用 models/.<名字>.tmp：Updater 每次打开 App 会清掉 models 下的 .tmp（LocalAsr.dropCopiesOfBundled），解压到一半会被删
+     */
     private fun unzip(app: Context, j: Job, zip: File, s: Spec) {
         val root = LocalAsr.modelsRoot(app)
-        val tmp = File(root, ".${s.name}.tmp")
+        val tmp = File(workDir(app), s.name)
         tmp.deleteRecursively()
         if (!tmp.mkdirs()) throw Failure("手机存储写不进去")
         var total = 0L
@@ -323,6 +389,7 @@ object ModelStore {
                         while (true) {
                             val n = z.read(buf)
                             if (n < 0) break
+                            if (j.cancelled) throw Cancelled() // 编码器那个文件一百五十多 MB，解压要几秒
                             total += n
                             if (total > s.size) throw Failure("模型包解开比说好的大")
                             out.write(buf, 0, n)
@@ -332,6 +399,7 @@ object ModelStore {
             }
             val dir = File(root, s.name)
             if (total != s.size) throw Failure("模型包解开的大小对不上")
+            if (j.cancelled) throw Cancelled()
             dir.deleteRecursively()
             if (!tmp.renameTo(dir)) throw Failure("手机存储写不进去")
         } catch (e: Exception) {
@@ -340,15 +408,31 @@ object ModelStore {
         }
     }
 
-    private val SAFE_NAME = Regex("[A-Za-z0-9_][A-Za-z0-9._-]{0,80}")
+    internal val SAFE_NAME = Regex("[A-Za-z0-9_][A-Za-z0-9._-]{0,80}")
+    private const val MAX_HOPS = 6
+    private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+    private val RANGE = Regex("""bytes\s+(\d+)-""")
 
-    private fun sha256(f: File): String {
+    internal fun rangeStart(header: String?): Long =
+        header?.let { RANGE.find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: -1L
+
+    internal fun allowedUrl(u: URL, allowDebug: Boolean): Boolean {
+        val host = u.host.lowercase()
+        if (allowDebug && (u.protocol == "http" || u.protocol == "https") && (host == "127.0.0.1" || host == "localhost")) {
+            return true
+        }
+        return u.protocol == "https" &&
+            (host == "github.com" || host.endsWith(".githubusercontent.com") || host == "gitee.com" || host.endsWith(".gitee.com"))
+    }
+
+    private fun sha256(j: Job, f: File): String {
         val md = MessageDigest.getInstance("SHA-256")
         f.inputStream().use { input ->
             val buf = ByteArray(256 * 1024)
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
+                if (j.cancelled) throw Cancelled()
                 md.update(buf, 0, n)
             }
         }

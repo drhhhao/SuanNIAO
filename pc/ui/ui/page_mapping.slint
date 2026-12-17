@@ -1,0 +1,1164 @@
+import { ActionItem, Lists, MapRow, OverviewRow, Recorder, Theme } from "./types.slint";
+import { Card, Chip, Field, GhostButton, Icon, IconButton, KeyPicker, KeyRow, KeyTile, MenuButton, Muted, NumberField, Page, PageHead, PrimaryButton, Segmented, Select, SettingRow, Switch, TableHead, ToolButton } from "./widgets.slint";
+
+// 一步动作的参数（随类型变）：宽的时候和类型下拉框排在一行，窄的时候换到第二行
+component ActionParams inherits HorizontalLayout {
+    in property <ActionItem> item;
+    callback choice-changed(int);
+    callback text-changed(string);
+    callback number-changed(int);
+    callback flag-changed(bool);
+    callback browse();
+    // 录快捷键：按下、松开的键交给 Rust 判断，返回 0 接着录、1 录好了、2 取消
+    callback record-key(string, bool, bool, bool, bool, bool) -> int;
+    property <bool> recording;
+    spacing: 8px;
+    if root.item.kind == 0 && !root.recording: VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        KeyPicker {
+            model: Lists.key-options;
+            shown: root.item.shown;
+            current-row: root.item.row;
+            invalid: root.item.shown == "";
+            selected(k) => {
+                root.choice-changed(k);
+            }
+        }
+    }
+    if root.item.kind == 0 && !root.recording: VerticalLayout {
+        alignment: center;
+        GhostButton {
+            small: true;
+            text: "录制";
+            has-icon: true;
+            icon: @image-url("../icons/record.svg");
+            clicked => {
+                Recorder.hint = "";
+                Recorder.active = true;
+                root.recording = true;
+            }
+        }
+    }
+    if root.item.kind == 1 && !root.recording: VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Field {
+            placeholder: "用 + 连接，例如 Ctrl+Shift+P";
+            text: root.item.text;
+            edited(t) => {
+                root.text-changed(t);
+            }
+        }
+    }
+    if root.item.kind == 1 && !root.recording: VerticalLayout {
+        alignment: center;
+        GhostButton {
+            small: true;
+            text: "录制";
+            has-icon: true;
+            icon: @image-url("../icons/record.svg");
+            clicked => {
+                Recorder.hint = "";
+                Recorder.active = true;
+                root.recording = true;
+            }
+        }
+    }
+    // 录的时候：按下按键或组合键就填进去，Esc 取消；点到别处也取消
+    if (root.item.kind == 0 || root.item.kind == 1) && root.recording: Rectangle {
+        horizontal-stretch: 1;
+        height: 34px;
+        border-radius: 9px;
+        border-width: 1.5px;
+        border-color: Theme.ink;
+        background: Theme.soft;
+        Text {
+            x: 11px;
+            width: parent.width - 22px;
+            height: parent.height;
+            text: Recorder.hint == "" ? (root.item.kind == 0 ? "按下要录的键…（Esc 取消）" : "按下要录的组合键…（Esc 取消）") : Recorder.hint + " + …";
+            color: Recorder.hint == "" ? Theme.mut : Theme.fg;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        FocusScope {
+            init => {
+                self.focus();
+            }
+            key-pressed(event) => {
+                if (root.record-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta, true) != 0) {
+                    Recorder.active = false;
+                    root.recording = false;
+                }
+                accept
+            }
+            key-released(event) => {
+                if (root.record-key(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta, false) != 0) {
+                    Recorder.active = false;
+                    root.recording = false;
+                }
+                accept
+            }
+            changed has-focus => {
+                if (!self.has-focus && root.recording) {
+                    Recorder.active = false;
+                    root.recording = false;
+                }
+            }
+        }
+    }
+    if root.item.kind == 2 || root.item.kind == 9: VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Select {
+            model: root.item.kind == 2 ? Lists.mouse-buttons : Lists.media-keys;
+            current-index: root.item.choice;
+            selected(c) => {
+                root.choice-changed(c);
+            }
+        }
+    }
+    if root.item.kind == 3 || root.item.kind == 4: VerticalLayout {
+        alignment: center;
+        Select {
+            width: 76px;
+            model: Lists.directions;
+            current-index: root.item.choice;
+            selected(c) => {
+                root.choice-changed(c);
+            }
+        }
+    }
+    if root.item.kind == 3: Muted {
+        text: "每次滚一格";
+        wrap: no-wrap;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    if root.item.kind == 4: VerticalLayout {
+        alignment: center;
+        NumberField {
+            prefix: "距离";
+            value: root.item.number;
+            minus => {
+                root.number-changed(Math.max(1, root.item.number - 10));
+            }
+            plus => {
+                root.number-changed(Math.min(500, root.item.number + 10));
+            }
+            typed(v) => {
+                root.number-changed(Math.max(1, Math.min(500, Math.round(v))));
+            }
+        }
+    }
+    if root.item.kind == 4: Muted {
+        text: "像素";
+        wrap: no-wrap;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    if root.item.kind == 5: VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Field {
+            placeholder: "要输入的文字，例如常用的提示词";
+            text: root.item.text;
+            edited(t) => {
+                root.text-changed(t);
+            }
+        }
+    }
+    if root.item.kind == 5: VerticalLayout {
+        alignment: center;
+        Select {
+            width: 112px;
+            model: Lists.paste-modes;
+            current-index: root.item.choice;
+            selected(c) => {
+                root.choice-changed(c);
+            }
+        }
+    }
+    if root.item.kind == 6: VerticalLayout {
+        alignment: center;
+        NumberField {
+            prefix: "等";
+            value: root.item.number;
+            minus => {
+                root.number-changed(Math.max(0, root.item.number - 50));
+            }
+            plus => {
+                root.number-changed(Math.min(300000, root.item.number + 50));
+            }
+            typed(v) => {
+                root.number-changed(Math.max(0, Math.min(300000, Math.round(v))));
+            }
+        }
+    }
+    if root.item.kind == 6: Muted {
+        text: "毫秒后再做后面的步骤";
+        wrap: no-wrap;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    if root.item.kind == 7: VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Field {
+            placeholder: "程序或快捷方式的完整路径（.exe、.lnk）";
+            text: root.item.text;
+            edited(t) => {
+                root.text-changed(t);
+            }
+        }
+    }
+    if root.item.kind == 7: VerticalLayout {
+        alignment: center;
+        GhostButton {
+            small: true;
+            text: "浏览…";
+            clicked => {
+                root.browse();
+            }
+        }
+    }
+    if root.item.kind == 8: VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Field {
+            placeholder: "网址，例如 example.com（只能是 http、https）";
+            text: root.item.text;
+            edited(t) => {
+                root.text-changed(t);
+            }
+        }
+    }
+    if root.item.kind == 10: VerticalLayout {
+        alignment: center;
+        Select {
+            width: 150px;
+            model: Lists.profile-directions;
+            current-index: root.item.choice;
+            selected(c) => {
+                root.choice-changed(c);
+            }
+        }
+    }
+    if root.item.kind == 10: VerticalLayout {
+        alignment: center;
+        Switch {
+            checked: root.item.flag;
+            toggled(on) => {
+                root.flag-changed(on);
+            }
+        }
+    }
+    if root.item.kind == 10: Text {
+        text: "循环切换";
+        color: Theme.fg2;
+        font-size: 12.5px;
+        vertical-alignment: center;
+        overflow: elide;
+        min-width: 0px;
+        horizontal-stretch: 1;
+    }
+    if root.item.kind == 11: Muted {
+        text: "什么都不做";
+        wrap: no-wrap;
+        overflow: elide;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    if root.item.kind < 0: Text {
+        text: root.item.text;
+        color: Theme.mut;
+        font-size: 12px;
+        vertical-alignment: center;
+        overflow: elide;
+        min-width: 0px;
+        horizontal-stretch: 1;
+    }
+}
+
+// 动作序列里的一步：序号、启用开关、类型、各类型的参数、上移下移删除。
+// 打开应用多一行（启动参数、已在运行就切过去）；不合法时下面一行红字；看不懂的步骤只读。
+// 窗口窄的时候参数换到第二行，免得挤在一起
+component ActionRow inherits Rectangle {
+    in property <ActionItem> item;
+    in property <int> index;
+    in property <int> count;
+    callback kind-changed(int);
+    callback choice-changed(int);
+    callback text-changed(string);
+    callback args-changed(string);
+    callback number-changed(int);
+    callback flag-changed(bool);
+    callback enabled-changed(bool);
+    callback move(int);
+    callback remove();
+    callback browse();
+    callback record-key(string, bool, bool, bool, bool, bool) -> int;
+    // 第二行开始的地方：对齐到类型下拉框
+    property <length> indent: 80px;
+    // 窗口窄（由主窗口按宽度算好传进来；不能看自己的宽度，否则和布局互相依赖）
+    in property <bool> narrow;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: root.item.enabled && root.item.kind >= 0 ? Theme.win : Theme.soft;
+    animate background { duration: 150ms; }
+    // 悬停在开关上时整行压到后面几行上面，提示才不会被挡住
+    z: enable-switch.hovered ? 1 : 0;
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 6px;
+                    background: Theme.soft;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.index + 1;
+                        color: Theme.fg2;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                visible: root.item.kind >= 0;
+                width: root.item.kind >= 0 ? 38px : 0px;
+                enable-switch := Switch {
+                    checked: root.item.enabled;
+                    toggled(on) => {
+                        root.enabled-changed(on);
+                    }
+                }
+            }
+            if root.item.kind >= 0: VerticalLayout {
+                alignment: center;
+                Select {
+                    width: 124px;
+                    model: Lists.action-kinds;
+                    current-index: root.item.kind;
+                    popup-min-width: 200px;
+                    popup-max-height: 400px;
+                    selected(k) => {
+                        root.kind-changed(k);
+                    }
+                }
+            }
+            if root.item.kind < 0: VerticalLayout {
+                alignment: center;
+                Chip {
+                    text: "看不懂的动作";
+                    tone: 2;
+                }
+            }
+            // 宽的时候参数排在这一行（停用的步骤淡一点）；窄的时候这里只是占位
+            if !root.narrow || root.item.kind < 0: Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                opacity: root.item.enabled ? 1 : 0.5;
+                ActionParams {
+                    item: root.item;
+                    choice-changed(c) => {
+                        root.choice-changed(c);
+                    }
+                    text-changed(t) => {
+                        root.text-changed(t);
+                    }
+                    number-changed(n) => {
+                        root.number-changed(n);
+                    }
+                    flag-changed(on) => {
+                        root.flag-changed(on);
+                    }
+                    browse => {
+                        root.browse();
+                    }
+                    record-key(t, c, a, sh, m, p) => {
+                        return root.record-key(t, c, a, sh, m, p);
+                    }
+                }
+            }
+            if root.narrow && root.item.kind >= 0: Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("../icons/up.svg");
+                    enabled: root.index > 0;
+                    clicked => {
+                        root.move(-1);
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("../icons/down.svg");
+                    enabled: root.index < root.count - 1;
+                    clicked => {
+                        root.move(1);
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("../icons/trash.svg");
+                    clicked => {
+                        root.remove();
+                    }
+                }
+            }
+        }
+        if root.narrow && root.item.kind >= 0 && root.item.kind != 11: HorizontalLayout {
+            padding-left: 32px;
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                opacity: root.item.enabled ? 1 : 0.5;
+                ActionParams {
+                    item: root.item;
+                    choice-changed(c) => {
+                        root.choice-changed(c);
+                    }
+                    text-changed(t) => {
+                        root.text-changed(t);
+                    }
+                    number-changed(n) => {
+                        root.number-changed(n);
+                    }
+                    flag-changed(on) => {
+                        root.flag-changed(on);
+                    }
+                    browse => {
+                        root.browse();
+                    }
+                    record-key(t, c, a, sh, m, p) => {
+                        return root.record-key(t, c, a, sh, m, p);
+                    }
+                }
+            }
+        }
+        if root.item.kind == 7: HorizontalLayout {
+            padding-left: root.narrow ? 32px : root.indent;
+            padding-right: root.narrow ? 0px : 104px;
+            spacing: 10px;
+            Field {
+                horizontal-stretch: 1;
+                placeholder: "启动参数（可以不填）";
+                text: root.item.args;
+                edited(t) => {
+                    root.args-changed(t);
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    checked: root.item.flag;
+                    toggled(on) => {
+                        root.flag-changed(on);
+                    }
+                }
+            }
+            Text {
+                text: "已经在运行就切到它的窗口";
+                color: Theme.fg2;
+                font-size: 12.5px;
+                vertical-alignment: center;
+            }
+        }
+        if root.item.problem != "": HorizontalLayout {
+            padding-left: root.narrow ? 32px : root.indent;
+            Text {
+                text: root.item.problem;
+                color: Theme.red;
+                font-size: 12px;
+                wrap: word-wrap;
+                min-width: 0px;
+                horizontal-stretch: 1;
+            }
+        }
+        if root.item.kind < 0: HorizontalLayout {
+            padding-left: 32px;
+            Muted {
+                text: "蒜鸟不认识这一步：保存时原样留着，执行时跳过。";
+            }
+        }
+    }
+    // 开关的说明：悬停时浮在开关上面
+    if enable-switch.hovered: Rectangle {
+        x: 34px;
+        y: -30px;
+        width: hint-text.preferred-width + 20px;
+        height: 26px;
+        border-radius: 7px;
+        background: Theme.ink;
+        hint-text := Text {
+            x: 10px;
+            height: parent.height;
+            text: root.item.enabled ? "关掉就跳过这一步" : "已停用，执行时跳过";
+            color: Theme.ink-fg;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component MappingPage inherits Page {
+    // 左边的列表：按页分组（可以收起），可以搜索
+    in property <[MapRow]> list;
+    in property <int> button-count;
+    in property <[OverviewRow]> rows;
+    in property <int> button-index;
+    in property <int> trigger-index;
+    // 「↑ · 长按」
+    in property <string> button-title;
+    // 页面多于一页时，按键所在的页
+    in property <string> button-page;
+    in property <[ActionItem]> actions;
+    // 当前按键按住时怎么办（0 长按一次 1 重复长按 2 连发 3 直通）、能不能选直通；各种时间（说明里用）
+    in property <int> hold;
+    in property <bool> passthrough-ok;
+    in property <int> long-press-ms;
+    in property <int> long-repeat-delay-ms;
+    in property <int> long-repeat-interval-ms;
+    in property <int> repeat-delay-ms;
+    in property <int> repeat-interval-ms;
+    callback hold-changed(int);
+    callback hold-blocked();
+    callback select-button(int);
+    callback toggle-page(int);
+    callback search(string);
+    callback select-trigger(int);
+    callback trigger-blocked(int);
+    callback add-action();
+    callback remove-action(int);
+    callback move-action(int, int);
+    callback action-kind(int, int);
+    callback action-choice(int, int);
+    callback action-text(int, string);
+    callback action-args(int, string);
+    callback action-number(int, int);
+    callback action-flag(int, bool);
+    callback action-enabled(int, bool);
+    callback browse(int);
+    callback goto(int);
+    // 窗口窄：动作的参数换到第二行
+    in property <bool> narrow-actions;
+    // 方案
+    in property <[string]> profile-names;
+    in property <int> profile-index;
+    callback profile-selected(int);
+    callback profile-new();
+    callback profile-copy();
+    callback profile-rename();
+    callback profile-delete();
+    // 动作下面的工具条
+    callback apply-preset(int);
+    callback copy-actions();
+    callback paste-actions();
+    callback save-sequence();
+    callback open-sequences();
+    callback record-key(int, string, bool, bool, bool, bool, bool) -> int;
+    property <OverviewRow> current: root.button-index >= 0 && root.button-index < root.rows.length ? root.rows[root.button-index] : { label: "", key: "", click: "", double: "", long: "", today: 0, index: 0, hold: 0, hold-name: "", icon: "", glyph: "", tone: 0, ignored: false };
+    property <string> query;
+    VerticalLayout {
+        alignment: start;
+        spacing: 16px;
+        PageHead {
+            title: "映射";
+            note: "每个键单击、双击、长按各做什么";
+        }
+        // 方案：布局共用，切方案只换每个按键的动作和按住时
+        Card {
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        source: @image-url("../icons/layers.svg");
+                        tint: Theme.fg2;
+                        size: 16px;
+                    }
+                }
+                Text {
+                    text: "方案";
+                    color: Theme.fg;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Select {
+                        width: 210px;
+                        model: root.profile-names;
+                        current-index: root.profile-index;
+                        popup-min-width: 240px;
+                        selected(i) => {
+                            root.profile-selected(i);
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToolButton {
+                        text: "新增";
+                        icon: @image-url("../icons/plus.svg");
+                        clicked => {
+                            root.profile-new();
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToolButton {
+                        text: "复制";
+                        icon: @image-url("../icons/copy.svg");
+                        clicked => {
+                            root.profile-copy();
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToolButton {
+                        text: "重命名";
+                        icon: @image-url("../icons/text.svg");
+                        clicked => {
+                            root.profile-rename();
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ToolButton {
+                        text: "删除";
+                        icon: @image-url("../icons/trash.svg");
+                        enabled: root.profile-names.length > 1;
+                        clicked => {
+                            root.profile-delete();
+                        }
+                    }
+                }
+                Text {
+                    text: "布局各方案共用";
+                    color: Theme.mut;
+                    font-size: 12.5px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+            }
+        }
+        if root.button-count == 0: Card {
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: "布局里还没有按键。先到「布局」里添加按键。";
+                    color: Theme.mut;
+                    font-size: 13px;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    PrimaryButton {
+                        text: "去布局";
+                        has-icon: true;
+                        icon-after: true;
+                        icon: @image-url("../icons/arrow.svg");
+                        clicked => {
+                            root.goto(1);
+                        }
+                    }
+                }
+            }
+        }
+        if root.button-count > 0: HorizontalLayout {
+            spacing: 16px;
+            // 左边：所有按键，按页分组
+            Card {
+                width: 250px;
+                VerticalLayout {
+                    alignment: start;
+                    padding: 6px;
+                    spacing: 2px;
+                    // 搜索
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: search.has-focus ? Theme.mut : Theme.line;
+                        background: Theme.soft;
+                        Icon {
+                            x: 10px;
+                            size: 14px;
+                            source: @image-url("../icons/search.svg");
+                            tint: Theme.mut;
+                        }
+                        if root.query == "": Text {
+                            x: 31px;
+                            width: parent.width - 40px;
+                            height: parent.height;
+                            text: "搜索按键或动作";
+                            color: Theme.mut;
+                            font-size: 12.5px;
+                            vertical-alignment: center;
+                        }
+                        search := TextInput {
+                            x: 31px;
+                            width: parent.width - 58px;
+                            height: parent.height;
+                            color: Theme.fg;
+                            font-size: 12.5px;
+                            vertical-alignment: center;
+                            single-line: true;
+                            selection-background-color: Theme.lime;
+                            selection-foreground-color: Theme.lime-fg;
+                            edited => {
+                                root.query = self.text;
+                                root.search(self.text);
+                            }
+                        }
+                        if root.query != "": Rectangle {
+                            x: parent.width - 28px;
+                            y: (parent.height - 22px) / 2;
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 6px;
+                            background: clear.has-hover ? Theme.hover : transparent;
+                            Icon {
+                                x: 4px;
+                                size: 14px;
+                                source: @image-url("../icons/x.svg");
+                                tint: Theme.mut;
+                            }
+                            clear := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    search.text = "";
+                                    root.query = "";
+                                    root.search("");
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        height: 4px;
+                    }
+                    for r[i] in root.list: Rectangle {
+                        height: r.header ? 34px : 44px;
+                        border-radius: 10px;
+                        background: !r.header && r.index == root.button-index ? Theme.hover : row-area.has-hover ? Theme.soft : transparent;
+                        animate background { duration: 150ms; }
+                        // 页面标题：名字、几个按键，点了收起 / 展开
+                        if r.header: HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    source: r.collapsed ? @image-url("../icons/chev-right.svg") : @image-url("../icons/chev.svg");
+                                    tint: Theme.mut;
+                                    size: 13px;
+                                }
+                            }
+                            Text {
+                                text: r.text;
+                                color: Theme.fg2;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: r.count;
+                                color: Theme.mut;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if !r.header: HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                KeyTile {
+                                    size: 28px;
+                                    icon: r.icon;
+                                    glyph: r.glyph;
+                                    tone: r.tone;
+                                }
+                            }
+                            Text {
+                                text: r.text;
+                                color: Theme.fg;
+                                font-size: 13px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: r.tag;
+                                color: Theme.mut;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        row-area := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                if (r.header) {
+                                    root.toggle-page(r.index);
+                                } else {
+                                    root.select-button(r.index);
+                                }
+                            }
+                        }
+                    }
+                    if root.list.length == 0: Text {
+                        height: 56px;
+                        text: "没有搜到";
+                        color: Theme.mut;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            // 右边：选中按键的某种按法
+            Card {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                VerticalLayout {
+                    alignment: start;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 10px;
+                        min-height: 58px;
+                        VerticalLayout {
+                            alignment: center;
+                            KeyTile {
+                                icon: root.current.icon;
+                                glyph: root.current.glyph;
+                                tone: root.current.tone;
+                            }
+                        }
+                        Text {
+                            text: root.button-title;
+                            color: Theme.fg;
+                            font-size: 15.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                        }
+                        if root.button-page != "": VerticalLayout {
+                            alignment: center;
+                            Chip {
+                                text: root.button-page;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            // 连发、直通时双击、长按不判定，置灰（点了说明为什么）
+                            Segmented {
+                                options: ["单击", "双击", "长按"];
+                                current: root.trigger-index;
+                                segment-width: 60px;
+                                disabled-from: root.hold == 2 || root.hold == 3 ? 1 : 99;
+                                picked(t) => {
+                                    root.select-trigger(t);
+                                }
+                                blocked(t) => {
+                                    root.trigger-blocked(t);
+                                }
+                            }
+                        }
+                    }
+                    SettingRow {
+                        label: "按住时";
+                        note: (root.hold == 0 ? "按住 " + root.long-press-ms + " 毫秒算一次「长按」" : root.hold == 1 ? "按住 " + root.long-press-ms + " 毫秒长按，之后每 " + root.long-repeat-interval-ms + " 毫秒一次" : root.hold == 2 ? "按住 " + root.repeat-delay-ms + " 毫秒后每 " + root.repeat-interval-ms + " 毫秒重复「单击」" : "按下就按住，松手才抬起，像实体键盘") + (root.passthrough-ok ? "" : "；直通要单击只有一个键");
+                        VerticalLayout {
+                            alignment: center;
+                            Segmented {
+                                options: Lists.hold-modes;
+                                current: root.hold;
+                                segment-width: 68px;
+                                disabled-from: root.passthrough-ok ? 99 : 3;
+                                picked(i) => {
+                                    root.hold-changed(i);
+                                }
+                                blocked => {
+                                    root.hold-blocked();
+                                }
+                            }
+                        }
+                    }
+                    // 连发、直通时配了双击、长按：说一声不会生效
+                    if root.current.ignored: HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 8px;
+                        Rectangle {
+                            border-radius: 9px;
+                            background: Theme.warn-bg;
+                            border-width: 1px;
+                            border-color: Theme.warn-line;
+                            HorizontalLayout {
+                                padding: 9px;
+                                padding-left: 12px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    alignment: start;
+                                    Icon {
+                                        source: @image-url("../icons/warn.svg");
+                                        tint: Theme.warn-fg;
+                                        size: 15px;
+                                    }
+                                }
+                                Muted {
+                                    text: "按住时是「" + root.current.hold-name + "」，双击、长按不生效；要用就改成「长按一次」或「重复长按」。";
+                                    color: Theme.warn-fg;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 6px;
+                        Muted {
+                            text: root.hold == 2 ? "按下就执行，按住一直重复。" : root.hold == 3 ? "按下时按住这个键，松手抬起。" : "按顺序执行，跳过停用的步骤。配了双击，单击会稍等再执行。";
+                        }
+                    }
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-top: 12px;
+                        padding-bottom: 16px;
+                        spacing: 8px;
+                        for a[ai] in root.actions: ActionRow {
+                            item: a;
+                            index: ai;
+                            count: root.actions.length;
+                            narrow: root.narrow-actions;
+                            kind-changed(k) => {
+                                root.action-kind(ai, k);
+                            }
+                            choice-changed(c) => {
+                                root.action-choice(ai, c);
+                            }
+                            text-changed(t) => {
+                                root.action-text(ai, t);
+                            }
+                            args-changed(t) => {
+                                root.action-args(ai, t);
+                            }
+                            number-changed(n) => {
+                                root.action-number(ai, n);
+                            }
+                            flag-changed(on) => {
+                                root.action-flag(ai, on);
+                            }
+                            enabled-changed(on) => {
+                                root.action-enabled(ai, on);
+                            }
+                            move(delta) => {
+                                root.move-action(ai, delta);
+                            }
+                            remove => {
+                                root.remove-action(ai);
+                            }
+                            browse => {
+                                root.browse(ai);
+                            }
+                            record-key(t, c, a, sh, m, p) => {
+                                return root.record-key(ai, t, c, a, sh, m, p);
+                            }
+                        }
+                        if root.actions.length == 0: Rectangle {
+                            height: 64px;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Theme.line2;
+                            background: Theme.soft;
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "还没有动作，按了不会有反应。";
+                                color: Theme.mut;
+                                font-size: 12.5px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            height: 40px;
+                            border-radius: 11px;
+                            border-width: 1px;
+                            border-color: add.has-hover ? Theme.mut : Theme.line2;
+                            background: add.has-hover ? Theme.soft : Theme.win;
+                            animate background, border-color { duration: 150ms; }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                Icon {
+                                    source: @image-url("../icons/plus.svg");
+                                    tint: Theme.fg2;
+                                    size: 15px;
+                                }
+                                Text {
+                                    text: "添加动作";
+                                    color: Theme.fg2;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            add := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.add-action();
+                                }
+                            }
+                        }
+                        // 工具条：预设、复制粘贴、已保存的序列（放不下就折到下一行）
+                        FlexboxLayout {
+                            spacing: 6px;
+                            padding-top: 4px;
+                            cross-axis-alignment: center;
+                            MenuButton {
+                                text: "预设";
+                                icon: @image-url("../icons/sparkle.svg");
+                                model: Lists.presets;
+                                popup-width: 300px;
+                                popup-height: 420px;
+                                selected(k) => {
+                                    root.apply-preset(k);
+                                }
+                            }
+                            ToolButton {
+                                text: "复制动作";
+                                icon: @image-url("../icons/copy.svg");
+                                enabled: root.actions.length > 0;
+                                clicked => {
+                                    root.copy-actions();
+                                }
+                            }
+                            ToolButton {
+                                text: "粘贴动作";
+                                icon: @image-url("../icons/paste.svg");
+                                clicked => {
+                                    root.paste-actions();
+                                }
+                            }
+                            ToolButton {
+                                text: "存为序列";
+                                icon: @image-url("../icons/bookmark.svg");
+                                enabled: root.actions.length > 0;
+                                clicked => {
+                                    root.save-sequence();
+                                }
+                            }
+                            ToolButton {
+                                text: "已保存的序列";
+                                icon: @image-url("../icons/bookmark.svg");
+                                clicked => {
+                                    root.open-sequences();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────────── 总览 ─────────────────────────
+
+export component OverviewPage inherits Page {
+    in property <[OverviewRow]> rows;
+    in property <string> profile-name;
+    in property <int> max-today;
+    callback open-key(int);
+    callback goto(int);
+    VerticalLayout {
+        alignment: start;
+        spacing: 16px;
+        PageHead {
+            title: "总览";
+            note: "方案「" + root.profile-name + "」的全部按键，点一行去改";
+            GhostButton {
+                text: "去映射里改";
+                has-icon: true;
+                icon-after: true;
+                icon: @image-url("../icons/arrow.svg");
+                clicked => {
+                    root.goto(2);
+                }
+            }
+        }
+        Card {
+            VerticalLayout {
+                alignment: start;
+                padding-top: 8px;
+                padding-bottom: 6px;
+                TableHead { }
+                for row[i] in root.rows: KeyRow {
+                    data: row;
+                    max-today: root.max-today;
+                    last: i == root.rows.length - 1;
+                    clicked => {
+                        root.open-key(i);
+                    }
+                }
+                if root.rows.length == 0: Text {
+                    text: "布局里还没有按键。";
+                    color: Theme.mut;
+                    font-size: 12.5px;
+                    height: 64px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

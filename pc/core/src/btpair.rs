@@ -19,7 +19,7 @@ use suanniao_config as config;
 use crate::log;
 
 /// 配对后这么久还没带口令连上来，就删掉这次配对
-const VERIFY_SECS: u64 = 120;
+const VERIFY_SECS: u64 = 30;
 
 #[derive(Default)]
 struct State {
@@ -38,8 +38,26 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    let mut guard = STATE.lock().unwrap();
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(State::default))
+}
+
+/// 只允许手机(0x02)、电脑/平板(0x01)及未分类/杂项(0x00/0x1F)设备自动配对，拒绝键鼠等 HID 外设(0x05)
+pub fn allow_device_class(cod: u32) -> bool {
+    let major = (cod >> 8) & 0x1F;
+    matches!(major, 0x00 | 0x01 | 0x02 | 0x1F)
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
 }
 
 /// 这台电脑的蓝牙地址；没有蓝牙（或者不支持经典蓝牙）是 None
@@ -90,14 +108,15 @@ pub fn open(code: &str) {
     });
 }
 
-/// 二维码关了：不再自动同意配对（口令留到过期，正在配对的手机还能用它连上来）
+/// 二维码关了：不再自动同意配对（锁外注销回调，避免与正在执行中的 on_auth 互锁）
 pub fn close() {
-    with(|s| {
+    let reg = with(|s| {
         s.open = false;
-        if let Some(handle) = s.reg.take() {
-            let _ = unsafe { BluetoothUnregisterAuthentication(handle) };
-        }
+        s.reg.take()
     });
+    if let Some(handle) = reg {
+        let _ = unsafe { BluetoothUnregisterAuthentication(handle) };
+    }
 }
 
 /// 放进二维码的蓝牙地址；二维码没开、没有蓝牙是空的
@@ -111,7 +130,7 @@ pub fn hello(peer: &str, code: &str) -> Option<bool> {
     let addr = parse_addr(peer)?;
     let now = config::now_secs();
     let (ok, pending) = with(|s| {
-        let ok = !code.is_empty() && s.codes.iter().any(|(c, exp)| c == code && *exp > now);
+        let ok = !code.is_empty() && s.codes.iter().any(|(c, exp)| ct_eq(c, code) && *exp > now);
         let pending = s.pending.iter().any(|(a, _, _)| *a == addr);
         s.pending.retain(|(a, _, _)| *a != addr);
         (ok, pending)
@@ -150,36 +169,69 @@ unsafe extern "system" fn on_auth(
     _param: *const core::ffi::c_void,
     params: *const BLUETOOTH_AUTHENTICATION_CALLBACK_PARAMS,
 ) -> windows::core::BOOL {
-    let Some(p) = (unsafe { params.as_ref() }) else { return true.into() };
-    let addr = unsafe { p.deviceInfo.Address.Anonymous.ullLong };
-    let name_len = p.deviceInfo.szName.iter().position(|&c| c == 0).unwrap_or(p.deviceInfo.szName.len());
-    let name = String::from_utf16_lossy(&p.deviceInfo.szName[..name_len]);
-    let method = p.authenticationMethod;
-    let mut response = BLUETOOTH_AUTHENTICATE_RESPONSE {
-        bthAddressRemote: p.deviceInfo.Address,
-        authMethod: method,
-        ..Default::default()
-    };
-    if method == BLUETOOTH_AUTHENTICATION_METHOD_NUMERIC_COMPARISON {
-        response.Anonymous.numericCompInfo.NumericValue = unsafe { p.Anonymous.Numeric_Value };
-    } else if method == BLUETOOTH_AUTHENTICATION_METHOD_PASSKEY_NOTIFICATION {
-        response.Anonymous.passkeyInfo.passkey = unsafe { p.Anonymous.Passkey };
-    } else {
-        // 老式 PIN 码之类：替用户填不了，拒掉（手机上会说配对失败）
-        response.negativeResponse = 1;
-        log!("⚠ 「{name}」要用老式 PIN 码配对，自动配对不支持，拒绝了");
-    }
-    let rc = unsafe { BluetoothSendAuthenticationResponseEx(None, &response) };
-    if response.negativeResponse == 0 {
-        if rc == 0 {
-            log!("🔵 自动同意了「{name}」（{}）的蓝牙配对，等它用蒜鸟连上来核对口令", format_addr(addr));
-            with(|s| {
-                s.pending.retain(|(a, _, _)| *a != addr);
-                s.pending.push((addr, Instant::now(), name));
-            });
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(p) = (unsafe { params.as_ref() }) else { return };
+        let addr = unsafe { p.deviceInfo.Address.Anonymous.ullLong };
+        let cod = p.deviceInfo.ulClassofDevice;
+        let name_len = p.deviceInfo.szName.iter().position(|&c| c == 0).unwrap_or(p.deviceInfo.szName.len());
+        let name = String::from_utf16_lossy(&p.deviceInfo.szName[..name_len]);
+        let method = p.authenticationMethod;
+        let mut response = BLUETOOTH_AUTHENTICATE_RESPONSE {
+            bthAddressRemote: p.deviceInfo.Address,
+            authMethod: method,
+            ..Default::default()
+        };
+        let busy_other = with(|s| !s.open || s.pending.iter().any(|(a, _, _)| *a != addr));
+        if busy_other {
+            response.negativeResponse = 1;
+            log!("⚠ 已有设备正在等待扫码蓝牙配对核验，拒绝「{name}」");
+        } else if !allow_device_class(cod) {
+            response.negativeResponse = 1;
+            log!("⚠ 拒绝非手机设备「{name}」（CoD {cod:#x}）的自动蓝牙配对");
+        } else if method == BLUETOOTH_AUTHENTICATION_METHOD_NUMERIC_COMPARISON {
+            response.Anonymous.numericCompInfo.NumericValue = unsafe { p.Anonymous.Numeric_Value };
+        } else if method == BLUETOOTH_AUTHENTICATION_METHOD_PASSKEY_NOTIFICATION {
+            response.Anonymous.passkeyInfo.passkey = unsafe { p.Anonymous.Passkey };
         } else {
-            log!("⚠ 同意「{name}」的蓝牙配对没成功：错误 {rc}");
+            // 老式 PIN 码之类：替用户填不了，拒掉（手机上会说配对失败）
+            response.negativeResponse = 1;
+            log!("⚠ 「{name}」要用老式 PIN 码配对，自动配对不支持，拒绝了");
         }
-    }
+        let rc = unsafe { BluetoothSendAuthenticationResponseEx(None, &response) };
+        if response.negativeResponse == 0 {
+            if rc == 0 {
+                log!("🔵 自动同意了「{name}」（{}）的蓝牙配对，等它用蒜鸟连上来核对口令", format_addr(addr));
+                with(|s| {
+                    s.pending.retain(|(a, _, _)| *a != addr);
+                    s.pending.push((addr, Instant::now(), name));
+                });
+                // 本次已放行一台设备，立即在后台线程关闭全局自动同意窗口，防止旁人趁机蹭配
+                std::thread::spawn(close);
+            } else {
+                log!("⚠ 同意「{name}」的蓝牙配对没成功：错误 {rc}");
+            }
+        }
+    }));
     true.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_class_rejects_peripherals_and_allows_phones() {
+        assert!(allow_device_class(0x5A020C)); // Major=0x02 (Phone)
+        assert!(allow_device_class(0x00010C)); // Major=0x01 (Computer)
+        assert!(allow_device_class(0x001F00)); // Major=0x1F (Uncategorized)
+        assert!(!allow_device_class(0x000540)); // Major=0x05 (Peripheral keyboard)
+        assert!(!allow_device_class(0x000580)); // Major=0x05 (Peripheral mouse)
+        assert!(!allow_device_class(0x000414)); // Major=0x04 (Audio/Video)
+    }
+
+    #[test]
+    fn close_without_registration_is_safe() {
+        close();
+        assert!(qr_addr().is_empty());
+    }
 }

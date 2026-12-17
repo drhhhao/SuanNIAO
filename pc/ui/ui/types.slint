@@ -1,0 +1,375 @@
+import { Palette } from "std-widgets.slint";
+
+// 位置和大小的单位是格，可以是小数
+export struct ModuleItem {
+    id: string,
+    kind: string,
+    label: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    // 按键：按住连发
+    repeat: bool,
+}
+
+// 一块区域，单位是格
+export struct Area {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+// 拖动中松手后模块会在哪：Rust 算好（对齐、不重叠、不出界）
+export struct Ghost {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    // false：放不下，画红框，松手不动
+    ok: bool,
+    // 旁边显示的字：「宽 1.25 × 高 2」「左 1.5 · 上 2」「和「回车」互换」
+    label: string,
+    // 拖到别的模块上互换位置：被换走的模块会去哪
+    moved: [Area],
+}
+
+// 动作序列里的一步，给映射页的一行用
+export struct ActionItem {
+    // 0 按键 1 组合键 2 鼠标按键 3 鼠标滚轮 4 光标移动 5 输入文本 6 等待 7 打开应用 8 打开网站 9 媒体控制 10 切换方案 11 禁用；-1 看不懂（只读）
+    kind: int,
+    // 下拉框选中的项：按键在按键表里的位置、鼠标键、方向、媒体键、粘贴方式
+    choice: int,
+    // 按键下拉框：选中的按键在列表里第几行（含分组标题，用来滚到它）和显示的字
+    row: int,
+    shown: string,
+    // 组合键、文本、路径、网址；看不懂的步骤是它的原文
+    text: string,
+    // 打开应用的启动参数
+    args: string,
+    // 光标距离、等待毫秒数
+    number: int,
+    // 打开应用：已经在运行就切到它的窗口
+    flag: bool,
+    enabled: bool,
+    // 不合法时的红字提示（网址、路径、按键名）
+    problem: string,
+}
+
+// 按键下拉框的一行：分组标题（header）或者一个按键（key 是它在按键表里的位置）
+export struct KeyOption {
+    text: string,
+    header: bool,
+    key: int,
+}
+
+// 导入遥控器映射的预览：一个遥控器键
+// 设置页「扫码连接」里一部扫码绑定过局域网的手机
+export struct LanPhoneRow {
+    id: string,
+    name: string,
+    detail: string,
+    online: bool,
+}
+
+export struct ImportRow {
+    // 键上的字（手机上显示的）
+    label: string,
+    // 图标（按单击的动作挑，见 OverviewRow）
+    icon: string,
+    glyph: string,
+    tone: int,
+    click: string,
+    double: string,
+    long: string,
+    // 按住时
+    hold: string,
+    // 补充说明（单击是补上的原键……）
+    note: string,
+    checked: bool,
+    // 三种按法有没有配
+    configured: bool,
+}
+
+// 已保存的动作序列：一条
+export struct SavedItem {
+    name: string,
+    summary: string,
+    count: int,
+}
+
+export struct OverviewRow {
+    label: string,
+    // 按键上的字
+    key: string,
+    click: string,
+    double: string,
+    long: string,
+    // 今天按了几次
+    today: int,
+    // 在映射页按键列表里是第几个
+    index: int,
+    // 按住时：0 长按一次 1 重复长按 2 连发 3 直通（2、3 时双击、长按不生效）
+    hold: int,
+    hold-name: string,
+    // 图标按单击的动作挑：icon 是图标名；没有合适图标的键 glyph 是两三个字（Esc、^C、F5），tone 是颜色
+    icon: string,
+    glyph: string,
+    tone: int,
+    // 连发、直通时又配了双击或长按：那些不会生效
+    ignored: bool,
+}
+
+export struct RecentItem {
+    // key：按键；voice：语音
+    kind: string,
+    title: string,
+    detail: string,
+    time: string,
+    // 按住连发合成一条时连着按了几下
+    count: int,
+    icon: string,
+    glyph: string,
+    tone: int,
+}
+
+// 映射页左边的列表：页面标题（可以收起）或者一个按键
+export struct MapRow {
+    header: bool,
+    text: string,
+    // 右边的小字：按住时（连发、直通、重复长按），或者配了的双击、长按
+    tag: string,
+    icon: string,
+    glyph: string,
+    tone: int,
+    // 按键：在所有按键里第几个；页面标题：第几页
+    index: int,
+    collapsed: bool,
+    // 页面标题：这一页（搜索时是搜到的）几个按键
+    count: int,
+}
+
+// 下拉框选项，由 Rust 填入，和配置里的取值一一对应
+export global Lists {
+    in property <[string]> action-kinds;
+    in property <[KeyOption]> key-options;
+    in property <[string]> mouse-buttons;
+    in property <[string]> directions;
+    in property <[string]> media-keys;
+    in property <[string]> paste-modes;
+    // 按住时的四种（名字和一句说明）
+    in property <[string]> hold-modes;
+    in property <[string]> hold-notes;
+    // 切换方案的方向
+    in property <[string]> profile-directions;
+    // 一键预设（分组）
+    in property <[KeyOption]> presets;
+    // 按键下拉框里输入的字：筛出名字或按键名里有它的（分组标题留着有结果的）
+    pure callback filter-keys(string) -> [KeyOption];
+}
+
+// 动效：统一的时长和缓动（顺滑，不回弹）
+export global Motion {
+    out property <duration> quick: 140ms;
+    out property <duration> normal: 240ms;
+}
+
+// ───────────────────────── 配色、图标 ─────────────────────────
+
+export global Theme {
+    // 截图检查用：强制深色（SuanNIAO.exe --dark，由主窗口设）
+    in-out property <bool> force-dark: false;
+    out property <bool> dark: root.force-dark || Palette.color-scheme == ColorScheme.dark;
+    out property <color> win: dark ? #0f0f10 : #ffffff;
+    out property <color> side: dark ? #131314 : #fbfbfa;
+    out property <color> line: dark ? #242427 : #ecebe8;
+    out property <color> line2: dark ? #2f2f33 : #e1e0dc;
+    out property <color> soft: dark ? #18181a : #f7f7f5;
+    out property <color> hover: dark ? #1e1e21 : #f1f1ee;
+    out property <color> fg: dark ? #f2f2f2 : #141414;
+    out property <color> fg2: dark ? #cfcfcf : #3a3a3a;
+    out property <color> mut: dark ? #8a8a8f : #8b8a86;
+    out property <color> ink: dark ? #f3f3f3 : #121212;
+    out property <color> ink-fg: dark ? #121212 : #ffffff;
+    out property <color> lime: dark ? #c3f06a : #dcf7a1;
+    out property <color> lime-fg: dark ? #1c2a06 : #3d5c0e;
+    out property <color> lime-dot: dark ? #bef264 : #84cc16;
+    out property <color> green: #22c55e;
+    out property <color> amber: #f59e0b;
+    out property <color> red: dark ? #f87171 : #dc2626;
+    // 醒目横幅（配置读不出来）
+    out property <color> warn-bg: dark ? #3a1f12 : #fff4e5;
+    out property <color> warn-line: dark ? #7c3a14 : #fcd9a8;
+    out property <color> warn-fg: dark ? #fdba74 : #9a3412;
+    // 电量低
+    out property <color> low: dark ? #fb7185 : #e11d48;
+    // 手机外观，和手机端一致
+    out property <color> phone-bg: dark ? #000000 : #efefec;
+    out property <color> phone-tile: dark ? #111111 : #ffffff;
+    out property <color> phone-line: dark ? #232323 : #e2e2de;
+    out property <color> phone-fg: dark ? #f2f2f2 : #121212;
+    out property <color> phone-mut: dark ? #767676 : #8d8d88;
+
+    // 色块：0 中性、1 青柠、2 橙、3 紫、4 绿
+    public pure function tone-bg(t: int) -> color {
+        if (t == 1) {
+            return lime;
+        }
+        if (t == 2) {
+            return dark ? #33210f : #ffedd5;
+        }
+        if (t == 3) {
+            return dark ? #251d3d : #ede9fe;
+        }
+        if (t == 4) {
+            return dark ? #0f2a19 : #dcfce7;
+        }
+        return dark ? #222225 : #f1f1ef;
+    }
+
+    public pure function tone-fg(t: int) -> color {
+        if (t == 1) {
+            return lime-fg;
+        }
+        if (t == 2) {
+            return dark ? #fb923c : #c2410c;
+        }
+        if (t == 3) {
+            return dark ? #a78bfa : #6d28d9;
+        }
+        if (t == 4) {
+            return dark ? #4ade80 : #15803d;
+        }
+        return dark ? #b4b4b9 : #5f5f5c;
+    }
+}
+
+// 图标名 → 图标（按键的图标按动作挑，名字由 Rust 给）
+export global Icons {
+    public pure function get(name: string) -> image {
+        if (name == "enter") {
+            return @image-url("../icons/enter.svg");
+        }
+        if (name == "del") {
+            return @image-url("../icons/del.svg");
+        }
+        if (name == "wrap") {
+            return @image-url("../icons/wrap.svg");
+        }
+        if (name == "tab") {
+            return @image-url("../icons/tab.svg");
+        }
+        if (name == "stab") {
+            return @image-url("../icons/stab.svg");
+        }
+        if (name == "up") {
+            return @image-url("../icons/up.svg");
+        }
+        if (name == "down") {
+            return @image-url("../icons/down.svg");
+        }
+        if (name == "left") {
+            return @image-url("../icons/left.svg");
+        }
+        if (name == "right") {
+            return @image-url("../icons/right.svg");
+        }
+        if (name == "kbd") {
+            return @image-url("../icons/kbd.svg");
+        }
+        if (name == "mouse") {
+            return @image-url("../icons/mouse.svg");
+        }
+        if (name == "wheel") {
+            return @image-url("../icons/wheel.svg");
+        }
+        if (name == "move") {
+            return @image-url("../icons/move.svg");
+        }
+        if (name == "text") {
+            return @image-url("../icons/text.svg");
+        }
+        if (name == "app") {
+            return @image-url("../icons/app.svg");
+        }
+        if (name == "globe") {
+            return @image-url("../icons/globe.svg");
+        }
+        if (name == "clock") {
+            return @image-url("../icons/clock.svg");
+        }
+        if (name == "music") {
+            return @image-url("../icons/music.svg");
+        }
+        if (name == "layers") {
+            return @image-url("../icons/layers.svg");
+        }
+        if (name == "stop") {
+            return @image-url("../icons/stop.svg");
+        }
+        if (name == "pad") {
+            return @image-url("../icons/pad.svg");
+        }
+        if (name == "mic") {
+            return @image-url("../icons/mic.svg");
+        }
+        return @image-url("../icons/btn.svg");
+    }
+}
+
+// 按键上的字 → 图标（布局画布、手机缩略图用：和手机端认的那几个键一致，手机上就是按字画的）
+export global Keys {
+    public pure function icon(label: string) -> image {
+        if (label == "↑" || label == "上") {
+            return @image-url("../icons/up.svg");
+        }
+        if (label == "↓" || label == "下") {
+            return @image-url("../icons/down.svg");
+        }
+        if (label == "←" || label == "左") {
+            return @image-url("../icons/left.svg");
+        }
+        if (label == "→" || label == "右") {
+            return @image-url("../icons/right.svg");
+        }
+        if (label == "回车" || label == "Enter" || label == "↵") {
+            return @image-url("../icons/enter.svg");
+        }
+        if (label == "删除" || label == "退格" || label == "Backspace" || label == "⌫") {
+            return @image-url("../icons/del.svg");
+        }
+        if (label == "换行") {
+            return @image-url("../icons/wrap.svg");
+        }
+        if (label == "Tab") {
+            return @image-url("../icons/tab.svg");
+        }
+        if (label == "Shift+Tab") {
+            return @image-url("../icons/stab.svg");
+        }
+        return @image-url("../icons/btn.svg");
+    }
+
+    // 手机上画图标的那几个键（其余的手机上直接写字）
+    public pure function drawn(label: string) -> bool {
+        return label == "↑" || label == "上" || label == "↓" || label == "下" || label == "←" || label == "左" || label == "→" || label == "右" || label == "回车" || label == "Enter" || label == "↵" || label == "删除" || label == "退格" || label == "Backspace" || label == "⌫" || label == "换行" || label == "Tab" || label == "Shift+Tab";
+    }
+
+}
+
+// 录快捷键的状态（全局：正在录的时候主窗口的撤销快捷键让开）
+export global Recorder {
+    in-out property <bool> active;
+    // 正在按着的修饰键，例如「Ctrl + Shift + …」
+    in-out property <string> hint;
+}
+
+// ───────────────────────── 设置 ─────────────────────────
+
+// 一位小数：1 → 1.0、2.5 → 2.5
+export global Fmt {
+    public pure function one(v: float) -> string {
+        return Math.floor(Math.round(v * 10) / 10) + "." + Math.mod(Math.round(v * 10), 10);
+    }
+}

@@ -13,8 +13,8 @@ android {
         applicationId = "dev.suanniao"
         minSdk = 28
         targetSdk = 35
-        versionCode = 37
-        versionName = "0.9.22"
+        versionCode = 38
+        versionName = "0.9.23"
         // 只给 64 位 ARM 手机用，本地语音识别的原生库只打这一种，安装包小很多
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -38,6 +38,9 @@ android {
 
     buildTypes {
         release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
         }
     }
@@ -100,10 +103,10 @@ dependencies {
     // 本地流式语音识别：https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.1
     implementation(files("libs/sherpa-onnx-2.0.1.aar"))
     // 扫电脑上的二维码（局域网绑定）：https://github.com/journeyapps/zxing-android-embedded
-    implementation("com.journeyapps:zxing-android-embedded:4.3.0") { isTransitive = false }
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.zxing:core:3.5.3")
-    // 扫码库申请相机权限时用到（ActivityCompat / ContextCompat）。只要它本身：带上依赖会多出协程、lifecycle 等好几 MB
-    implementation("androidx.core:core:1.13.1") { isTransitive = false }
+    // 扫码库申请相机权限时用到（ActivityCompat / ContextCompat）。由 release 的 R8 自动裁剪无用类
+    implementation("androidx.core:core:1.13.1")
     // 豆包云端识别（DoubaoAsr.kt）：WebSocket 连识别服务、注册设备号
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // 豆包识别要 Opus 编码的声音：纯 Java 的 Opus 编码器（libopus 的移植），不带 .so

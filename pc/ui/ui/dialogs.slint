@@ -1,0 +1,926 @@
+import { ImportRow, ModuleItem, SavedItem, Theme } from "./types.slint";
+import { CardHead, Chip, DialogCard, GhostButton, Icon, IconButton, KeyCap, KeyTile, Muted, PhonePreview, PrimaryButton, ProgressBar, Stepper, Switch, WrapText } from "./widgets.slint";
+
+// 扫码连接手机：二维码（一次性配对码，10 分钟有效）、这台电脑的地址、怎么扫。
+// 同一个码蓝牙配对、局域网绑定都用（手机按扫码时选的连接方式用）
+export component LanDialog inherits DialogCard {
+    in property <image> qr;
+    in property <bool> ready;
+    in property <string> addr-text;
+    in property <string> note;
+    callback close();
+    card-width: 460px;
+    card-height: 520px;
+    dismiss => {
+        root.close();
+    }
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        Text {
+            text: "扫码连接手机";
+            color: Theme.fg;
+            font-size: 16px;
+            font-weight: 700;
+        }
+        WrapText {
+            text: "手机蒜鸟里点顶上的「＋ 添加电脑」或电脑名 →「扫码连接电脑」，扫下面的码。";
+            color: Theme.fg2;
+            font-size: 13px;
+        }
+        HorizontalLayout {
+            alignment: center;
+            // 二维码一直是白底黑块（深色模式也是），手机才扫得出来
+            Rectangle {
+                width: 268px;
+                height: 268px;
+                border-radius: 12px;
+                background: #ffffff;
+                border-width: 1px;
+                border-color: Theme.line2;
+                if root.ready: Image {
+                    x: 14px;
+                    y: 14px;
+                    width: 240px;
+                    height: 240px;
+                    source: root.qr;
+                    image-rendering: pixelated;
+                }
+                if !root.ready: Text {
+                    text: "正在准备二维码…";
+                    color: #888888;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.addr-text;
+            color: Theme.fg;
+            font-size: 12.5px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        WrapText {
+            text: root.note;
+            color: Theme.mut;
+            font-size: 11.5px;
+        }
+        Rectangle {
+            vertical-stretch: 1;
+        }
+        HorizontalLayout {
+            alignment: end;
+            GhostButton {
+                text: "关闭";
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+    }
+}
+
+// 确认框：标题、说明（可以多行）、确定和取消。notice：只是告诉一声（报错），只有一个「知道了」
+export component ConfirmDialog inherits DialogCard {
+    in property <string> title;
+    in property <string> body;
+    in property <string> ok-text: "确定";
+    in property <bool> danger;
+    in property <bool> notice;
+    callback accept();
+    callback cancel();
+    card-width: 560px;
+    card-height: Math.min(560px, 150px + body-text.height);
+    dismiss => {
+        if (root.notice) {
+            root.accept();
+        } else {
+            root.cancel();
+        }
+    }
+    VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+        Text {
+            text: root.title;
+            color: Theme.fg;
+            font-size: 16px;
+            font-weight: 700;
+        }
+        Flickable {
+            vertical-stretch: 1;
+            content-height: body-text.height;
+            body-text := WrapText {
+                width: parent.width;
+                text: root.body;
+                color: Theme.fg2;
+                font-size: 13px;
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            if !root.notice: GhostButton {
+                text: "取消";
+                clicked => {
+                    root.cancel();
+                }
+            }
+            if !root.danger: PrimaryButton {
+                text: root.ok-text;
+                clicked => {
+                    root.accept();
+                }
+            }
+            if root.danger: Rectangle {
+                height: 36px;
+                min-width: 96px;
+                border-radius: 10px;
+                background: danger-area.has-hover ? Theme.red.darker(0.1) : Theme.red;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    Text {
+                        text: root.ok-text;
+                        color: #ffffff;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                    }
+                }
+                danger-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.accept();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 有新版本：版本号、这次更新了什么、手机 App 是不是也有新版。
+// 立即更新：下载电脑端的安装包（进度条），下载好了蒜鸟自己关掉、打开安装程序，装好以后再打开（ui/src/update.rs）
+export component UpdateDialog inherits DialogCard {
+    in property <string> current;
+    in property <string> version;
+    // 「12.3 MB · 10 月 30 日发布」
+    in property <string> detail;
+    in property <[string]> notes;
+    // 没列出来的还有几条
+    in property <int> more;
+    // 手机 App 也有新版时的一句话，空的就不显示
+    in property <string> phone;
+    // 0 看看，1 正在下载，2 没成（下载出错），3 下载好了、正在打开安装程序
+    in property <int> stage;
+    in property <float> progress;
+    in property <string> progress-text;
+    in property <string> error;
+    callback update-now();
+    callback later();
+    callback skip();
+    callback cancel-download();
+    callback open-page();
+    card-width: 520px;
+    card-height: Math.min(620px, body.preferred-height);
+    // 正在下载时点遮罩、按 Esc 不关（要关点「取消」）
+    dismissable: root.stage == 0 || root.stage == 2;
+    dismiss => {
+        if (root.stage == 0 || root.stage == 2) {
+            root.later();
+        }
+    }
+    body := VerticalLayout {
+        alignment: start;
+        padding: 24px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 14px;
+            Rectangle {
+                width: 52px;
+                height: 52px;
+                border-radius: 14px;
+                background: Theme.lime;
+                Image {
+                    source: @image-url("../../assets/logo.svg");
+                    width: 36px;
+                    height: 36px;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 7px;
+                Text {
+                    text: root.stage == 1 ? "正在下载蒜鸟 " + root.version : root.stage == 2 ? "更新没有完成" : root.stage == 3 ? "正在打开安装程序" : "蒜鸟有新版本了";
+                    color: Theme.fg;
+                    font-size: 18px;
+                    font-weight: 700;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Chip {
+                        text: root.current;
+                    }
+                    Icon {
+                        source: @image-url("../icons/right.svg");
+                        tint: Theme.mut;
+                        size: 13px;
+                    }
+                    Chip {
+                        text: root.version;
+                        tone: 1;
+                        dot: true;
+                    }
+                    if root.detail != "": Text {
+                        text: "  " + root.detail;
+                        color: Theme.mut;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        if root.stage != 2: Rectangle {
+            background: Theme.soft;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.line;
+            VerticalLayout {
+                padding: 14px;
+                padding-top: 12px;
+                spacing: 7px;
+                Text {
+                    text: "这次更新了";
+                    color: Theme.mut;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                }
+                for note in root.notes: HorizontalLayout {
+                    spacing: 9px;
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 7px;
+                        Rectangle {
+                            width: 5px;
+                            height: 5px;
+                            border-radius: 2.5px;
+                            background: Theme.lime-dot;
+                        }
+                    }
+                    WrapText {
+                        text: note;
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.notes.length == 0: Muted {
+                    text: "这次没写更新说明。";
+                }
+                if root.more > 0: Muted {
+                    text: "……还有 " + root.more + " 条，网页上看得到全部";
+                    font-size: 12px;
+                }
+            }
+        }
+        if root.phone != "" && root.stage == 0: HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 1px;
+                Icon {
+                    source: @image-url("../icons/phone.svg");
+                    tint: Theme.fg2;
+                    size: 15px;
+                }
+            }
+            Muted {
+                text: root.phone;
+                color: Theme.fg2;
+                horizontal-stretch: 1;
+            }
+        }
+        if root.stage == 1 || root.stage == 3: VerticalLayout {
+            spacing: 8px;
+            ProgressBar {
+                value: root.stage == 3 ? 1 : root.progress;
+            }
+            Muted {
+                text: root.progress-text;
+                font-size: 12px;
+            }
+        }
+        if root.stage == 2: Rectangle {
+            background: Theme.warn-bg;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.warn-line;
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: start;
+                    padding-top: 1px;
+                    Icon {
+                        source: @image-url("../icons/warn.svg");
+                        tint: Theme.warn-fg;
+                        size: 16px;
+                    }
+                }
+                WrapText {
+                    text: root.error;
+                    color: Theme.warn-fg;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            // 跳过：这个版本不再提醒（「关于」里还看得到）
+            if root.stage == 0: Rectangle {
+                width: skip-text.preferred-width;
+                skip-text := Text {
+                    text: "跳过这个版本";
+                    color: skip-area.has-hover ? Theme.fg2 : Theme.mut;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                }
+                skip-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.skip();
+                    }
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            if root.stage == 0: GhostButton {
+                text: "以后再说";
+                clicked => {
+                    root.later();
+                }
+            }
+            if root.stage == 0: PrimaryButton {
+                text: "立即更新";
+                has-icon: true;
+                icon: @image-url("../icons/download.svg");
+                clicked => {
+                    root.update-now();
+                }
+            }
+            if root.stage == 1: GhostButton {
+                text: "取消";
+                clicked => {
+                    root.cancel-download();
+                }
+            }
+            if root.stage == 2: GhostButton {
+                text: "去网页下载";
+                has-icon: true;
+                icon: @image-url("../icons/globe.svg");
+                clicked => {
+                    root.open-page();
+                }
+            }
+            if root.stage == 2: GhostButton {
+                text: "关闭";
+                clicked => {
+                    root.later();
+                }
+            }
+            if root.stage == 2: PrimaryButton {
+                text: "重试";
+                has-icon: true;
+                icon: @image-url("../icons/refresh.svg");
+                clicked => {
+                    root.update-now();
+                }
+            }
+        }
+    }
+}
+
+// 起名字：一个输入框（回车就是确定）
+export component NameDialog inherits DialogCard {
+    in property <string> title;
+    in property <string> note;
+    in property <string> initial;
+    in property <string> ok-text: "确定";
+    callback accept(string);
+    callback cancel();
+    card-width: 460px;
+    card-height: 210px;
+    // 点遮罩不关（会丢掉输入的名字），Esc 关
+    dismissable: false;
+    focus-self: false;
+    dismiss => {
+        root.cancel();
+    }
+    VerticalLayout {
+        padding: 22px;
+        spacing: 12px;
+        Text {
+            text: root.title;
+            color: Theme.fg;
+            font-size: 16px;
+            font-weight: 700;
+        }
+        if root.note != "": Muted {
+            text: root.note;
+        }
+        Rectangle {
+            height: 36px;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.ink : Theme.line2;
+            background: Theme.win;
+            input := TextInput {
+                x: 11px;
+                width: parent.width - 22px;
+                height: parent.height;
+                text: root.initial;
+                color: Theme.fg;
+                font-size: 13.5px;
+                vertical-alignment: center;
+                single-line: true;
+                selection-background-color: Theme.lime;
+                selection-foreground-color: Theme.lime-fg;
+                init => {
+                    self.focus();
+                    self.select-all();
+                }
+                accepted => {
+                    root.accept(self.text);
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            GhostButton {
+                text: "取消";
+                clicked => {
+                    root.cancel();
+                }
+            }
+            PrimaryButton {
+                text: root.ok-text;
+                clicked => {
+                    root.accept(input.text);
+                }
+            }
+        }
+    }
+}
+
+// 已保存的动作序列：把当前按法存起来，或者插入 / 替换到当前按法，可以改名、删除
+export component SequencesDialog inherits DialogCard {
+    in property <[SavedItem]> items;
+    in property <string> target;
+    in property <int> current-count;
+    callback save();
+    callback insert(int);
+    callback replace(int);
+    callback rename(int);
+    callback remove(int);
+    callback close();
+    card-width: 720px;
+    card-height: 560px;
+    dismiss => {
+        root.close();
+    }
+    VerticalLayout {
+        CardHead {
+            title: "已保存的动作序列";
+            icon: @image-url("../icons/bookmark.svg");
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: @image-url("../icons/x.svg");
+                    clicked => {
+                        root.close();
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 12px;
+            spacing: 10px;
+            Muted {
+                text: "当前：" + root.target + "（" + root.current-count + " 步）。存起来后可以插入或替换到别的按法。";
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                PrimaryButton {
+                    text: "把当前按法存为序列";
+                    clicked => {
+                        root.save();
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+        if root.items.length == 0: VerticalLayout {
+            vertical-stretch: 1;
+            alignment: center;
+            Muted {
+                text: "还没有保存过动作序列。";
+                horizontal-alignment: center;
+            }
+        }
+        if root.items.length > 0: Flickable {
+            vertical-stretch: 1;
+            content-height: root.items.length * 58px;
+            for item[i] in root.items: Rectangle {
+                y: i * 58px;
+                height: 58px;
+                if i > 0: Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.line;
+                }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 2px;
+                        Text {
+                            text: item.name;
+                            color: Theme.fg;
+                            font-size: 13.5px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: item.count + " 步：" + item.summary;
+                            color: Theme.mut;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                    for b[bi] in ["插入", "替换", "改名", "删除"]: VerticalLayout {
+                        alignment: center;
+                        GhostButton {
+                            small: true;
+                            text: b;
+                            clicked => {
+                                if (bi == 0) {
+                                    root.insert(i);
+                                } else if (bi == 1) {
+                                    root.replace(i);
+                                } else if (bi == 2) {
+                                    root.rename(i);
+                                } else {
+                                    root.remove(i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────────── 对话框 ─────────────────────────
+
+// 改网格：先选好再应用（所有页面的模块都会跟着变大变小），下面是第一页在新网格里的样子
+export component GridDialog inherits DialogCard {
+    in property <int> columns;
+    in property <int> rows;
+    in property <[ModuleItem]> modules;
+    pure callback problem(int, int) -> string;
+    callback apply(int, int);
+    callback cancel();
+    property <int> c: root.columns;
+    property <int> r: root.rows;
+    property <string> issue: root.problem(root.c, root.r);
+    card-width: 500px;
+    card-height: 430px;
+    dismiss => {
+        root.cancel();
+    }
+    VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+        Text {
+            text: "改网格";
+            color: Theme.fg;
+            font-size: 16px;
+            font-weight: 700;
+        }
+        Muted {
+            text: "所有页面共用网格，格子越多，模块越小。";
+            font-size: 12.5px;
+        }
+        HorizontalLayout {
+            spacing: 20px;
+            PhonePreview {
+                width: 132px;
+                height: 236px;
+                modules: root.modules;
+                columns: root.c;
+                rows: root.r;
+            }
+            VerticalLayout {
+                spacing: 12px;
+                alignment: start;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Text {
+                        width: 28px;
+                        text: "列";
+                        color: Theme.mut;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                    }
+                    Stepper {
+                        text: root.c + " 列";
+                        text-width: 64px;
+                        minus => {
+                            root.c = Math.max(2, root.c - 1);
+                        }
+                        plus => {
+                            root.c = Math.min(8, root.c + 1);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    Text {
+                        width: 28px;
+                        text: "行";
+                        color: Theme.mut;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                    }
+                    Stepper {
+                        text: root.r + " 行";
+                        text-width: 64px;
+                        minus => {
+                            root.r = Math.max(3, root.r - 1);
+                        }
+                        plus => {
+                            root.r = Math.min(16, root.r + 1);
+                        }
+                    }
+                }
+                Muted {
+                    text: root.issue != "" ? root.issue : root.c == root.columns && root.r == root.rows ? "现在是 " + root.columns + " 列 × " + root.rows + " 行，可选 2～8 列、3～16 行。" : "从 " + root.columns + " 列 × " + root.rows + " 行改成 " + root.c + " 列 × " + root.r + " 行。改完可以撤销。";
+                    color: root.issue != "" ? Theme.red : Theme.mut;
+                }
+            }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: end;
+            GhostButton {
+                text: "取消";
+                clicked => {
+                    root.cancel();
+                }
+            }
+            PrimaryButton {
+                text: "应用";
+                enabled: root.issue == "" && (root.c != root.columns || root.r != root.rows);
+                clicked => {
+                    root.apply(root.c, root.r);
+                }
+            }
+        }
+    }
+}
+
+// 导入遥控器映射：先预览每个键和它的动作，勾选后确认
+export component ImportDialog inherits DialogCard {
+    in property <string> source;
+    in property <string> page;
+    in property <[ImportRow]> rows;
+    in property <int> count;
+    in property <bool> as-profile;
+    in property <string> profile-name;
+    in property <string> current-profile;
+    callback toggle(int);
+    callback as-profile-changed(bool);
+    callback confirm();
+    callback cancel();
+    card-width: 860px;
+    card-height: 660px;
+    // 点遮罩不关（会丢掉勾选），Esc 关
+    dismissable: false;
+    dismiss => {
+        root.cancel();
+    }
+    VerticalLayout {
+        CardHead {
+            title: "导入遥控器映射";
+            icon: @image-url("../icons/import.svg");
+            VerticalLayout {
+                alignment: center;
+                Chip {
+                    text: root.source;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 10px;
+            Muted {
+                text: "勾选要导入的键，确认后新建一页「" + root.page + "」。只读取，不改遥控器软件的数据。";
+                font-size: 12.5px;
+                horizontal-stretch: 1;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-bottom: 10px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    checked: root.as-profile;
+                    toggled(on) => {
+                        root.as-profile-changed(on);
+                    }
+                }
+            }
+            Text {
+                text: root.as-profile ? "导入成新方案「" + root.profile-name + "」并切过去（其余按键沿用当前方案的映射）" : "不新建方案，写进当前方案「" + root.current-profile + "」";
+                color: Theme.fg;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+        }
+        Rectangle {
+            height: 34px;
+            background: Theme.soft;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: Theme.line;
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.line;
+            }
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                Rectangle {
+                    width: 38px;
+                }
+                for title[ti] in ["按键", "单击", "双击", "长按", "按住时"]: Text {
+                    horizontal-stretch: ti == 0 ? 1.2 : ti == 4 ? 0.8 : 1;
+                    min-width: 0px;
+                    preferred-width: 0px;
+                    text: title;
+                    color: Theme.mut;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Flickable {
+            vertical-stretch: 1;
+            content-height: root.rows.length * 52px;
+            for row[i] in root.rows: Rectangle {
+                y: i * 52px;
+                height: 52px;
+                opacity: row.checked ? 1 : 0.55;
+                animate opacity { duration: 150ms; }
+                if i > 0: Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.line;
+                }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        Switch {
+                            checked: row.checked;
+                            toggled => {
+                                root.toggle(i);
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        horizontal-stretch: 1.2;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            KeyTile {
+                                size: 30px;
+                                icon: row.icon;
+                                glyph: row.glyph;
+                                tone: row.tone;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: row.label;
+                                color: Theme.fg;
+                                font-size: 13px;
+                                font-weight: 600;
+                                overflow: elide;
+                            }
+                            if row.note != "": Text {
+                                text: row.note;
+                                color: Theme.mut;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                    for cell in [row.click, row.double, row.long]: HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            KeyCap {
+                                text: cell;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        horizontal-stretch: 0.8;
+                        min-width: 0px;
+                        preferred-width: 0px;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            Chip {
+                                text: row.hold;
+                                tone: row.configured ? 3 : 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 1px;
+            background: Theme.line;
+        }
+        HorizontalLayout {
+            padding: 14px;
+            spacing: 10px;
+            alignment: end;
+            GhostButton {
+                text: "取消";
+                clicked => {
+                    root.cancel();
+                }
+            }
+            PrimaryButton {
+                text: "导入 " + root.count + " 个键";
+                enabled: root.count > 0;
+                clicked => {
+                    root.confirm();
+                }
+            }
+        }
+    }
+}

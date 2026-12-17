@@ -27,6 +27,7 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.Proxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
@@ -66,14 +67,24 @@ object DoubaoAsr {
 
     private const val SAMPLE_RATE = LocalAsr.SAMPLE_RATE
     private const val FRAME = 320                 // 20 ms 一包
-    private const val CONNECT_TIMEOUT_MS = 3000L  // 按下后这么久还没开始会话就退回本地
-    private const val FINAL_TIMEOUT_MS = 4000L    // 说完后这么久还没最终结果就退回本地
+    private const val CONNECT_TIMEOUT_MS = 5000L  // 按下后这么久还没开始会话就退回本地（给校园网/弱网抖动留余量）
+    private const val FINAL_TIMEOUT_MS = 4000L    // 说完后这么久还没最终结果就收尾或退回本地
+    /** 一次按住里豆包自己结束会话（手还按着、锁定中）最多接着开几次新会话；再多就当它用不了 */
+    private const val MAX_CONTINUES = 20
+    /** 上一个会话不到这么多包（1 秒）就被结束了：不是时长到了，是出了问题，不再接着开 */
+    private const val MIN_SESSION_PACKETS = 50
+    /** 退回本地识别的音频缓存上限（60 秒，约 1.9 MB）：超过不再攒整段音频防长录音 OOM */
+    private const val MAX_FALLBACK_SAMPLES = SAMPLE_RATE * 60
+    /** 中途退回本地时，云端已有这么多字就保留作已定稿前缀，只把后续音频交给本地识别，避免从 t=0 重放导致整段退格擦除 */
+    internal const val PRESERVE_CLOUD_MIN_CHARS = 6
     private const val PREFS = "doubao_asr"
     private const val KEY_DEVICE = "device_id"
 
     private val main = Handler(Looper.getMainLooper())
     private val http: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            // 豆包是国内服务：绕过系统 HTTP 代理（如 Clash 127.0.0.1:7890），避免代理抖动拖慢或掐断 WebSocket
+            .proxy(Proxy.NO_PROXY)
             .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(15, TimeUnit.SECONDS)
@@ -156,17 +167,36 @@ object DoubaoAsr {
         }
     }
 
-    /** 手机现在有能上网的网络 */
+    /** 手机现在有能上网的网络（不强求 VALIDATED：校园网/VPN 环境下系统探测常丢该标记，实际通不通交给建连本身） */
     fun networkUp(context: Context): Boolean {
         val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
         val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
+    /** 前一个会话的字接上新会话的：前面没以标点结尾就补个逗号（两边都是英文、数字时补空格） */
+    internal fun join(a: String, b: String): String {
+        if (a.isEmpty() || b.isEmpty()) return a + b
+        val x = a.last()
+        if (!x.isLetterOrDigit()) return a + b
+        return if (x.code < 128 && b.first().code < 128) "$a $b" else "$a，$b"
+    }
+
+    /** 中途退回本地识别时，是否保留云端已识别文字作为定稿前缀，只对后续录音跑本地识别 */
+    internal fun shouldPreserveCloudPrefix(cloudText: String, fallbackOverflow: Boolean): Boolean =
+        cloudText.isNotEmpty() && (fallbackOverflow || cloudText.codePointCount(0, cloudText.length) >= PRESERVE_CLOUD_MIN_CHARS)
+
+    /** 将保留的云端前缀与本地识别续写结果拼接起来 */
+    internal fun joinLocalFallback(prefix: String, localText: String, finished: Boolean): String {
+        if (prefix.isEmpty()) return localText
+        if (localText.isEmpty()) return if (finished) LocalAsr.withEnding(prefix) else prefix
+        return join(prefix, localText)
+    }
+
     // ───────── protobuf（只有两种消息，手写） ─────────
 
     /** AsrRequest：2 token · 3 "ASR" · 5 方法 · 6 JSON · 7 音频 · 8 request_id · 9 帧序号 */
-    private fun request(method: String, rid: String, token: String? = null, payload: String? = null, audio: ByteArray? = null, seq: Int = 0): ByteString {
+    internal fun request(method: String, rid: String, token: String? = null, payload: String? = null, audio: ByteArray? = null, seq: Int = 0): ByteString {
         val o = ByteArrayOutputStream()
         fun varint(v0: Long) {
             var v = v0
@@ -185,14 +215,15 @@ object DoubaoAsr {
     }
 
     /** AsrResponse：4 消息类型 · 5 状态码 · 6 状态说明 · 7 结果 JSON */
-    private class Reply(val type: String, val code: Long, val message: String, val json: String)
+    internal class Reply(val type: String, val code: Long, val message: String, val json: String)
 
-    private fun parse(b: ByteArray): Reply {
+    internal fun parse(b: ByteArray): Reply {
         var i = 0
         var type = ""; var code = 0L; var message = ""; var json = ""
         fun varint(): Long {
             var r = 0L; var s = 0
             while (true) {
+                if (i >= b.size || s >= 64) error("坏的回复")
                 val c = b[i++].toInt() and 0xFF
                 r = r or ((c and 0x7F).toLong() shl s)
                 if (c < 0x80) return r
@@ -204,10 +235,18 @@ object DoubaoAsr {
             val field = (key ushr 3).toInt()
             when ((key and 7).toInt()) {
                 0 -> varint().let { if (field == 5) code = it }
-                1 -> i += 8
-                5 -> i += 4
+                1 -> {
+                    if (i + 8 > b.size) error("坏的回复")
+                    i += 8
+                }
+                5 -> {
+                    if (i + 4 > b.size) error("坏的回复")
+                    i += 4
+                }
                 2 -> {
-                    val n = varint().toInt()
+                    val len = varint()
+                    if (len < 0 || len > b.size - i) error("坏的回复")
+                    val n = len.toInt()
                     val s = String(b, i, n, Charsets.UTF_8)
                     i += n
                     when (field) { 4 -> type = s; 6 -> message = s; 7 -> json = s }
@@ -260,38 +299,55 @@ object DoubaoAsr {
         private var finished = false          // onDone 已经报了
         private var micError: String? = null
         private var micEnded = false
+        @Volatile private var hadAudio = false
 
-        /** 从按下起录到的全部声音（退回本地时从头交给本地模型） */
+        /** 从按下起录到的全部声音（上限 60 秒；退回本地后和超过上限时立刻释放） */
         private val recorded = ArrayList<ShortArray>()
+        private var recordedSamples = 0
+        private var fallbackOverflow = false
         private var local: LocalAsr.Dictation? = null
 
         // 云端这一路
-        private val rid = "ime_android_" + UUID.randomUUID()
+        private var rid = newRid()
         private val io = Executors.newSingleThreadExecutor()   // 编码、发送保持顺序
-        private var ws: WebSocket? = null
+        @Volatile private var ws: WebSocket? = null
+        /** 第几个连接：豆包自己结束会话后会接着开新的，旧连接晚到的消息、断开都不算数 */
+        @Volatile private var generation = 0
+        private var did = ""
+        /** 前面几个会话（豆包自己结束了的）认出的文字：新会话的字接在它后面 */
+        private var base = ""
+        private var continues = 0
+        private var sessionPackets = 0
         private var sessionUp = false
         private val pending = ArrayList<ByteArray>()            // 会话开始前编好的包
         private var seq = 0
         private var finishSent = false
-        private var cloudText = ""
-        private var finalText: String? = null
+        @Volatile private var cloudText = ""
+        @Volatile private var finalText: String? = null
         private val pcm = ShortArray(FRAME)
         private var pcmFill = 0
-        private val encoder = OpusEncoder(SAMPLE_RATE, 1, OpusApplication.OPUS_APPLICATION_AUDIO).apply {
-            setBitrate(32000)
-            setComplexity(5)
-        }
+        private var encoder = newEncoder()
         private val opusOut = ByteArray(1500)
         private var startedAt = 0L
 
         private val connectTimeout = Runnable { fallBack("连不上豆包，改用本地识别") }
-        private val finalTimeout = Runnable { fallBack("豆包太久没回，改用本地识别") }
+        private val finalTimeout = Runnable {
+            post {
+                if (local != null || finished) return@post
+                val keep = finalText ?: cloudText
+                if (keep.isNotEmpty()) {
+                    Log.w(TAG, "豆包识别：等最终结果超时，保留已有云端结果（${keep.length} 字）")
+                    done(keep)
+                } else {
+                    fallBack("豆包太久没回，改用本地识别")
+                }
+            }
+        }
 
         override fun start() {
             startedAt = SystemClock.uptimeMillis()
             main.post { if (!cancelled) listener.onReady() } // 马上能说：连上之前录到的声音先攒着
             thread(name = "doubao-mic", isDaemon = true) { if (wav != null) replay(wav) else record() }
-            fallback?.let(LocalAsr::preload) // 退回时少等一会儿
             if (!networkUp(app)) return fallBack("没有网络，改用本地识别")
             main.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS)
             post {
@@ -299,7 +355,8 @@ object DoubaoAsr {
                     Log.w(TAG, "豆包识别：注册设备号失败", it)
                     return@post fallBack("豆包识别还没准备好，改用本地识别")
                 }
-                if (cancelled || local != null) return@post
+                // 注册慢、这期间已经退回本地或者报了结果：不再连（连了也没人关）
+                if (synchronized(lock) { cancelled || finished || local != null }) return@post
                 connect(did)
             }
         }
@@ -312,6 +369,8 @@ object DoubaoAsr {
             synchronized(lock) {
                 cancelled = true
                 stopping = true
+                recorded.clear()
+                recordedSamples = 0
                 local?.cancel()
             }
             main.removeCallbacks(connectTimeout)
@@ -377,20 +436,31 @@ object DoubaoAsr {
 
         /** 录到一段：留底、报音量，交给云端（或已经退回的本地） */
         private fun audio(chunk: ShortArray) {
+            hadAudio = true
             reportLevel(chunk)
             val toLocal = synchronized(lock) {
-                recorded += chunk
+                if (fallback != null && local == null && !fallbackOverflow) {
+                    if (recordedSamples + chunk.size <= MAX_FALLBACK_SAMPLES) {
+                        recorded += chunk
+                        recordedSamples += chunk.size
+                    } else {
+                        recorded.clear()
+                        recordedSamples = 0
+                        fallbackOverflow = true
+                    }
+                }
                 local
             }
             if (toLocal != null) toLocal.push(toFloat(chunk)) else post { encode(chunk) }
         }
 
         private fun audioEnded() {
-            val toLocal = synchronized(lock) {
+            val (toLocal, failFast) = synchronized(lock) {
                 micEnded = true
-                local
+                local to (micError != null && !hadAudio && local == null)
             }
             if (toLocal != null) toLocal.endInput(micError)
+            else if (failFast) post { done("", micError) }
             else post { flushAndFinish() }
         }
 
@@ -414,57 +484,127 @@ object DoubaoAsr {
         }
 
         private fun connect(did: String) {
+            this.did = did
+            val gen = ++generation
             val req = Request.Builder().url("$WS_URL?aid=$AID&device_id=$did")
                 .header("User-Agent", userAgent)
                 .header("proto-version", "v2")
                 .header("x-custom-keepalive", "true")
                 .build()
-            ws = http.newWebSocket(req, object : WebSocketListener() {
+            val sessionRid = rid
+            val socket = http.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    webSocket.send(request("StartTask", rid, token = APP_KEY))
+                    if (gen != generation) return
+                    webSocket.send(request("StartTask", sessionRid, token = APP_KEY))
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    if (gen != generation) return
                     val r = runCatching { parse(bytes.toByteArray()) }.getOrNull() ?: return
                     when (r.type) {
-                        "TaskStarted" -> webSocket.send(request("StartSession", rid, token = APP_KEY, payload = sessionConfig(did)))
+                        "TaskStarted" -> webSocket.send(request("StartSession", sessionRid, token = APP_KEY, payload = sessionConfig(did)))
                         "SessionStarted" -> {
                             main.removeCallbacks(connectTimeout)
                             Log.i(TAG, "豆包识别：会话开始，用时 ${SystemClock.uptimeMillis() - startedAt} ms")
                             post {
+                                if (gen != generation) return@post
                                 sessionUp = true
                                 pending.forEach(::sendAudio)
                                 pending.clear()
                                 if (finishSent) sendFinish()
                             }
                         }
-                        "SessionFinished" -> post { done(finalText ?: cloudText) }
+                        "SessionFinished" -> post {
+                            if (gen != generation) return@post
+                            // 还在录音（手按着、锁定中）豆包就结束了会话：多半是一次会话有时长上限，接着开一个，字接在后面
+                            if (finishSent) done(finalText ?: cloudText) else continueSession()
+                        }
                         "TaskFailed", "SessionFailed" -> {
                             Log.w(TAG, "豆包识别：${r.type} ${r.code} ${r.message}")
-                            fallBack("豆包识别出错，改用本地识别")
+                            post {
+                                if (gen != generation || local != null || finished) return@post
+                                val keep = finalText ?: cloudText
+                                if (finishSent && keep.isNotEmpty()) done(keep)
+                                else fallBack("豆包识别出错，改用本地识别")
+                            }
                         }
-                        else -> if (r.json.isNotEmpty()) result(r.json)
+                        else -> if (r.json.isNotEmpty()) result(gen, r.json)
                     }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    if (gen != generation) return
                     Log.w(TAG, "豆包识别：连接失败 ${t.javaClass.simpleName}: ${t.message} ${response?.code ?: ""}")
-                    fallBack("豆包连接断了，改用本地识别")
+                    post {
+                        if (gen != generation || local != null || finished) return@post
+                        val keep = finalText ?: cloudText
+                        if (finishSent && keep.isNotEmpty()) {
+                            Log.w(TAG, "豆包识别：收尾阶段断开，保留已有云端结果（${keep.length} 字）")
+                            done(keep)
+                        } else {
+                            fallBack("豆包连接断了，改用本地识别")
+                        }
+                    }
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    post { if (finalText == null && !finished) fallBack("豆包连接断了，改用本地识别") }
+                    post {
+                        if (gen != generation || local != null || finished) return@post
+                        val keep = finalText ?: cloudText
+                        if (finishSent) {
+                            if (keep.isNotEmpty()) done(keep)
+                            else fallBack("豆包连接断了，改用本地识别")
+                        } else if (code == 1000 && sessionPackets >= MIN_SESSION_PACKETS && continues < MAX_CONTINUES) {
+                            continueSession()
+                        } else {
+                            fallBack("豆包连接断了，改用本地识别")
+                        }
+                    }
                 }
             })
+            val stale = synchronized(lock) {
+                if (cancelled || finished || local != null || gen != generation) {
+                    true
+                } else {
+                    ws = socket
+                    false
+                }
+            }
+            if (stale) socket.close(1000, null)
+        }
+
+        /**
+         * 豆包在录音还没结束时结束了会话（在 io 线程）：把到现在的字记成 base，换个新连接、新会话接着识别，
+         * 新会话开始前录到的声音照样先攒着。上一个会话太短、接着开了太多次，就当豆包用不了（退回本地，从头识别）
+         */
+        private fun continueSession() {
+            if (local != null || finished) return
+            if (sessionPackets < MIN_SESSION_PACKETS || continues >= MAX_CONTINUES) {
+                Log.w(TAG, "豆包识别：会话提前结束（这一段 $sessionPackets 包，已经接了 $continues 次）")
+                return fallBack("豆包识别中断了，改用本地识别")
+            }
+            continues += 1
+            base = finalText ?: cloudText
+            finalText = null
+            Log.i(TAG, "豆包识别：会话被豆包结束了，接着开第 ${continues + 1} 个（前面 ${base.length} 字）")
+            ws?.close(1000, null)
+            sessionUp = false
+            seq = 0
+            sessionPackets = 0
+            rid = newRid()
+            encoder = newEncoder() // 新会话从头解码
+            main.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS)
+            connect(did)
         }
 
         /** 识别结果：results[0].text 是到现在为止的全部文字；is_interim = false 是最终结果 */
-        private fun result(json: String) {
+        private fun result(gen: Int, json: String) {
             val first = runCatching { JSONObject(json).optJSONArray("results")?.optJSONObject(0) }.getOrNull() ?: return
-            val text = LocalAsr.normalize(first.optString("text"))
+            val part = LocalAsr.normalize(first.optString("text"))
             val isFinal = first.has("is_interim") && !first.optBoolean("is_interim", true)
             post {
-                if (local != null || finished) return@post
+                if (gen != generation || local != null || finished) return@post
+                val text = join(base, part)
                 finalText = if (isFinal) text else null // 说话中途也可能有一段「最终」，后面又接着出字
                 if (text != cloudText) {
                     cloudText = text
@@ -493,6 +633,7 @@ object DoubaoAsr {
 
         private fun sendAudio(p: ByteArray) {
             seq += 1
+            sessionPackets += 1
             ws?.send(request("TaskRequest", rid, payload = "{\"extra\":{},\"timestamp_ms\":${System.currentTimeMillis()}}", audio = p, seq = seq))
         }
 
@@ -512,26 +653,40 @@ object DoubaoAsr {
         private fun isLocal() = synchronized(lock) { local != null }
 
         /** 云端出了最终结果（在 io 线程） */
-        private fun done(text: String) {
+        private fun done(text: String, micErr: String? = micError) {
             synchronized(lock) {
                 if (finished || local != null) return
                 finished = true
+                recorded.clear()
+                recordedSamples = 0
             }
+            // 结果报出去以后 VoiceButton 就不再管这一次（不会再调 finish()）：麦克风得自己停，
+            // 不然服务器先结束会话（手还按着、锁定中）时会一直录下去
+            stopping = true
             main.removeCallbacks(finalTimeout)
             main.removeCallbacks(connectTimeout)
             val final = LocalAsr.withEnding(text)
-            Log.i(TAG, "豆包识别：${(SystemClock.uptimeMillis() - startedAt) / 1000f} 秒，「$final」")
-            main.post { if (!cancelled) listener.onDone(final, micError) }
+            val secs = (SystemClock.uptimeMillis() - startedAt) / 1000f
+            if (BuildConfig.DEBUG) Log.i(TAG, "豆包识别：$secs 秒，「$final」")
+            else Log.i(TAG, "豆包识别：$secs 秒，${final.length} 字")
+            // 豆包健康完成：若之前退回过本地模型，60 秒无使用自动释放 ~200 MB
+            fallback?.takeIf(LocalAsr::isLoaded)?.let { LocalAsr.releaseLater(LocalAsr.DOUBAO_IDLE_RELEASE_MS) }
+            main.post { if (!cancelled) listener.onDone(final, micErr) }
             closeCloud()
         }
 
         private fun closeCloud() {
-            ws?.close(1000, null)
-            ws = null
+            val old = synchronized(lock) { ws.also { ws = null } }
+            old?.close(1000, null)
             io.shutdown()
         }
 
-        /** 豆包用不了：从头交给本地模型（录到的声音都还在），之后录到的也给它 */
+        /**
+         * 豆包用不了：退回本地模型。
+         * - 刚开始说话、云端字很少时：从 t=0 重放已录音频（60 秒内），不丢字；
+         * - 中途已有较多云端文字（或录音超过 60 秒）时：保留云端文字作定稿前缀，只把后续音频送给本地续写，
+         *   避免从头重放发出上百次退格抹掉已经打到电脑上的字。
+         */
         private fun fallBack(reason: String) {
             main.removeCallbacks(connectTimeout)
             main.removeCallbacks(finalTimeout)
@@ -539,16 +694,38 @@ object DoubaoAsr {
             val dictation: LocalAsr.Dictation
             synchronized(lock) {
                 if (cancelled || finished || local != null) return
-                if (model == null) {
+                val keep = finalText?.takeIf { it.isNotEmpty() } ?: cloudText
+                val preservePrefix = shouldPreserveCloudPrefix(keep, fallbackOverflow)
+                if (model == null || (fallbackOverflow && keep.isEmpty())) {
                     finished = true
-                    main.post { if (!cancelled) listener.onDone(LocalAsr.withEnding(cloudText), NO_LOCAL_MODEL) }
+                    stopping = true // 同 done()：报了结果就停麦克风
+                    recorded.clear()
+                    recordedSamples = 0
+                    val msg = if (model == null) NO_LOCAL_MODEL else "豆包中途断开，已保留刚才打出的字"
+                    main.post { if (!cancelled) listener.onDone(LocalAsr.withEnding(keep), msg) }
                     closeCloud()
                     return
                 }
-                Log.i(TAG, "豆包识别：$reason")
-                dictation = LocalAsr.Dictation(model, Relay(), external = true)
-                // 在锁里把已经录到的先送进去，之后录到的（audio() 也要拿锁）才排在后面，顺序不乱
-                recorded.forEach { dictation.push(toFloat(it)) }
+                if (preservePrefix && micEnded) {
+                    finished = true
+                    stopping = true
+                    recorded.clear()
+                    recordedSamples = 0
+                    val final = LocalAsr.withEnding(keep)
+                    Log.i(TAG, "豆包识别：$reason（录音已结束，直接保留已有 ${final.length} 字）")
+                    main.post { if (!cancelled) listener.onDone(final, micError) }
+                    closeCloud()
+                    return
+                }
+                val prefix = if (preservePrefix) keep else ""
+                Log.i(TAG, "豆包识别：$reason${if (prefix.isNotEmpty()) "（保留已识别 ${prefix.length} 字，后续音频交本地续写）" else ""}")
+                dictation = LocalAsr.Dictation(model, Relay(prefix), external = true)
+                // 只有在没保留云端前缀时才从 t=0 重放已录音频；后续录到的（audio() 也要拿锁）排在后面
+                if (!preservePrefix) {
+                    recorded.forEach { dictation.push(toFloat(it)) }
+                }
+                recorded.clear()
+                recordedSamples = 0
                 if (micEnded) dictation.endInput(micError)
                 local = dictation
             }
@@ -557,12 +734,22 @@ object DoubaoAsr {
             dictation.start()
         }
 
-        /** 退回本地后：本地识别的文字、结果照常转给 VoiceButton（音量还是这里报） */
-        private inner class Relay : LocalAsr.Listener {
-            override fun onText(text: String) = listener.onText(text)
-            override fun onDone(text: String, error: String?) = listener.onDone(text, error)
+        /** 退回本地后：本地识别的文字、结果接在保留的云端前缀后面转给 VoiceButton（音量还是这里报） */
+        private inner class Relay(private val prefix: String = "") : LocalAsr.Listener {
+            override fun onText(text: String) = listener.onText(joinLocalFallback(prefix, text, finished = false))
+            override fun onDone(text: String, error: String?) {
+                LocalAsr.releaseLater(LocalAsr.DOUBAO_IDLE_RELEASE_MS)
+                listener.onDone(joinLocalFallback(prefix, text, finished = true), error)
+            }
         }
 
         private fun toFloat(s: ShortArray) = FloatArray(s.size) { s[it] / 32768f }
+
+        private fun newRid() = "ime_android_" + UUID.randomUUID()
+
+        private fun newEncoder() = OpusEncoder(SAMPLE_RATE, 1, OpusApplication.OPUS_APPLICATION_AUDIO).apply {
+            setBitrate(32000)
+            setComplexity(5)
+        }
     }
 }

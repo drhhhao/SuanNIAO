@@ -252,6 +252,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         return LRESULT(0);
     }
+    if msg == WM_POWERBROADCAST {
+        // PBT_APMRESUMESUSPEND (0x0007) / PBT_APMRESUMEAUTOMATIC (0x0012)：睡眠唤醒后自检重建蓝牙 RFCOMM 服务
+        if matches!(wparam.0 as u32, PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC) {
+            link::request_bt_restart("系统从睡眠恢复");
+        }
+        return LRESULT(1);
+    }
     let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
     if taskbar_created != 0 && msg == taskbar_created {
         notify(NIM_ADD); // 资源管理器重启后托盘图标会丢，重新加上

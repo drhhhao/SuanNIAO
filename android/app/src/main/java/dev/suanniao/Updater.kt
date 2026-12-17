@@ -37,6 +37,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.math.BigInteger
 import java.net.HttpURLConnection
 import java.net.MalformedURLException
 import java.net.SocketTimeoutException
@@ -137,7 +138,7 @@ class Updater(private val host: Host, private val overlays: Overlays) {
     private class Ready(val info: Info, val file: File)
 
     /** 说给用户听的失败原因 */
-    private class Failure(override val message: String) : Exception(message)
+    internal class Failure(override val message: String) : Exception(message)
     /** 签名和装着的对不上：覆盖装不上 */
     private class Conflict : Exception()
     private class Cancelled : Exception()
@@ -898,14 +899,9 @@ class Updater(private val host: Host, private val overlays: Overlays) {
 
     /**
      * 签名对得上：装着的这个现在用的签名，新安装包里都有（新包换过密钥的话，旧的在它的签名历史里）。
-     * 哪边读不到签名就不拦，交给系统安装器判断
+     * 任何一边读不到签名信息都 fail-closed 返回 false，防止绕过签名校验
      */
-    private fun sameSigner(mine: PackageInfo?, theirs: PackageInfo): Boolean {
-        val current = mine?.signingInfo?.apkContentsSigners ?: return true
-        val signing = theirs.signingInfo ?: return true
-        val known = signing.apkContentsSigners.orEmpty().toSet() + signing.signingCertificateHistory.orEmpty()
-        return current.all { it in known }
-    }
+    internal fun sameSigner(mine: PackageInfo?, theirs: PackageInfo?): Boolean = sameSignerCheck(mine, theirs)
 
     // ───────── 安装 ─────────
 
@@ -1003,19 +999,36 @@ class Updater(private val host: Host, private val overlays: Overlays) {
 
     // ───────── 联网 ─────────
 
-    /** 读 latest.json（最多 256 KB） */
+    /** 读 latest.json（最多 256 KB）并核对 Ed25519 签名 latest.json.sig（公钥与电脑端 pc/update 一致） */
     private fun fetchManifest(url: String, test: Boolean): Info {
+        val bytes = fetchSmall(url, test, MAX_MANIFEST)
+            ?: throw Failure("发布页上还没有更新信息")
+        verifyRemoteSignature(url, bytes, needSignature = !test, test = test)
+        return parse(String(bytes, Charsets.UTF_8))
+    }
+
+    private fun fetchSmall(url: String, test: Boolean, limit: Int): ByteArray? {
         val c = open(url, test, from = 0, gzip = true)
         try {
-            when (val code = c.responseCode) {
-                HttpURLConnection.HTTP_OK -> {}
-                HttpURLConnection.HTTP_NOT_FOUND -> throw Failure("发布页上还没有更新信息")
+            return when (val code = c.responseCode) {
+                HttpURLConnection.HTTP_OK -> c.inputStream.use { readAtMost(it, limit) }
+                    ?: throw Failure("更新信息太大，读不懂")
+                HttpURLConnection.HTTP_NOT_FOUND -> null
                 else -> throw Failure("服务器返回 $code")
             }
-            val bytes = c.inputStream.use { readAtMost(it, MAX_MANIFEST) } ?: throw Failure("更新信息太大，读不懂")
-            return parse(String(bytes, Charsets.UTF_8))
         } finally {
             c.disconnect()
+        }
+    }
+
+    private fun verifyRemoteSignature(manifestUrl: String, body: ByteArray, needSignature: Boolean, test: Boolean) {
+        val sig = fetchSmall("$manifestUrl.sig", test, MAX_SIG)
+        if (sig == null) {
+            if (needSignature) throw Failure("读不到更新信息的签名，没用它")
+            return
+        }
+        if (!verifyEd25519(UPDATE_PUBLIC_KEY, body, sig)) {
+            throw Failure("更新信息的签名对不上，没用它")
         }
     }
 
@@ -1048,12 +1061,7 @@ class Updater(private val host: Host, private val overlays: Overlays) {
         throw Failure("跳转太多次")
     }
 
-    private fun allowed(u: URL, test: Boolean): Boolean {
-        if (test) return u.protocol == "https" || u.protocol == "http"
-        val host = u.host.lowercase()
-        return u.protocol == "https" &&
-            (host == "github.com" || host.endsWith(".githubusercontent.com") || host == "gitee.com" || host.endsWith(".gitee.com"))
-    }
+    private fun allowed(u: URL, test: Boolean): Boolean = allowedUrl(u, test)
 
     private fun readAtMost(input: InputStream, limit: Int): ByteArray? {
         val out = ByteArrayOutputStream()
@@ -1067,8 +1075,7 @@ class Updater(private val host: Host, private val overlays: Overlays) {
     }
 
     /** 续传时服务器回的 Content-Range「bytes 起点-终点/总长」里的起点 */
-    private fun rangeStart(c: HttpURLConnection): Long =
-        c.getHeaderField("Content-Range")?.let { RANGE.find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: -1L
+    private fun rangeStart(c: HttpURLConnection): Long = rangeStartHeader(c.getHeaderField("Content-Range"))
 
     /** 检查失败的原因（接在「检查失败：」后面） */
     private fun checkReason(e: Throwable): String = when {
@@ -1198,6 +1205,11 @@ class Updater(private val host: Host, private val overlays: Overlays) {
         private const val MAX_HOPS = 6
         private val REDIRECTS = setOf(301, 302, 303, 307, 308)
         private const val MAX_MANIFEST = 256 * 1024
+        private const val MAX_SIG = 256
+        /** 与电脑端 pc/update/src/lib.rs 一致的 latest.json Ed25519 公钥 */
+        internal val UPDATE_PUBLIC_KEY: ByteArray = hexBytes(
+            "d7eb6ba00cf26816e5e08419291895e9f7c10a220bdcfd7a3d8532735080c9e9",
+        )
         /** 下载前除了安装包本身，还要留出这么多空间 */
         private const val SPARE_BYTES = 64L * 1024 * 1024
         private const val MB = 1024.0 * 1024.0
@@ -1236,8 +1248,143 @@ class Updater(private val host: Host, private val overlays: Overlays) {
         /** 安装包放在这里（App 自己的缓存目录） */
         fun dir(context: Context) = File(context.cacheDir, "update")
 
+        internal fun allowedUrl(u: URL, test: Boolean): Boolean {
+            if (test) return u.protocol == "https" || u.protocol == "http"
+            val host = u.host.lowercase()
+            return u.protocol == "https" &&
+                (host == "github.com" || host.endsWith(".githubusercontent.com") || host == "gitee.com" || host.endsWith(".gitee.com"))
+        }
+
+        internal fun rangeStartHeader(header: String?): Long =
+            header?.let { RANGE.find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: -1L
+
+        /** 签名对得上：任何一边读不到 signingInfo 都 fail-closed 返回 false */
+        internal fun sameSignerCheck(mine: PackageInfo?, theirs: PackageInfo?): Boolean {
+            val current = mine?.signingInfo?.apkContentsSigners?.takeIf { it.isNotEmpty() } ?: return false
+            val signing = theirs?.signingInfo ?: return false
+            val known = signing.apkContentsSigners.orEmpty().toSet() + signing.signingCertificateHistory.orEmpty()
+            if (known.isEmpty()) return false
+            return current.all { it in known }
+        }
+
+        internal fun hexBytes(hex: String): ByteArray =
+            ByteArray(hex.length / 2) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+
+        /** 纯 Kotlin RFC 8032 Ed25519 验签（兼容 Android API 28+ 与 JVM 单测，与电脑端 ring 一致） */
+        internal fun verifyEd25519(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean =
+            Ed25519.verify(publicKey, message, signature)
+
+        private object Ed25519 {
+            private val P = BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
+            private val L = BigInteger.ONE.shiftLeft(252)
+                .add(BigInteger("27742317777372353535851937790883648493"))
+            private val D = BigInteger.valueOf(-121665)
+                .multiply(BigInteger.valueOf(121666).modInverse(P)).mod(P)
+            private val D2 = D.shiftLeft(1).mod(P)
+            private val I = BigInteger.valueOf(2).modPow(P.subtract(BigInteger.ONE).shiftRight(2), P)
+            private val EXP_P58 = P.subtract(BigInteger.valueOf(5)).shiftRight(3)
+
+            private class Point(val x: BigInteger, val y: BigInteger, val z: BigInteger, val t: BigInteger)
+
+            private val IDENTITY = Point(BigInteger.ZERO, BigInteger.ONE, BigInteger.ONE, BigInteger.ZERO)
+            private val BASE: Point = run {
+                val by = BigInteger.valueOf(4).multiply(BigInteger.valueOf(5).modInverse(P)).mod(P)
+                val bx = recoverX(by, 0)!!
+                Point(bx, by, BigInteger.ONE, bx.multiply(by).mod(P))
+            }
+
+            private fun fromLittleEndian(bytes: ByteArray): BigInteger {
+                val be = ByteArray(bytes.size + 1)
+                for (i in bytes.indices) be[bytes.size - i] = bytes[i]
+                return BigInteger(be)
+            }
+
+            private fun recoverX(y: BigInteger, signBit: Int): BigInteger? {
+                if (y >= P) return null
+                val y2 = y.multiply(y).mod(P)
+                val u = y2.subtract(BigInteger.ONE).mod(P)
+                val v = D.multiply(y2).add(BigInteger.ONE).mod(P)
+                val v3 = v.multiply(v).mod(P).multiply(v).mod(P)
+                val v7 = v3.multiply(v3).mod(P).multiply(v).mod(P)
+                var x = u.multiply(v3).mod(P).multiply(u.multiply(v7).mod(P).modPow(EXP_P58, P)).mod(P)
+                val vx2 = v.multiply(x).mod(P).multiply(x).mod(P)
+                if (vx2 != u) {
+                    if (vx2 != P.subtract(u).mod(P)) return null
+                    x = x.multiply(I).mod(P)
+                }
+                if (x.signum() == 0 && signBit == 1) return null
+                val xOdd = if (x.testBit(0)) 1 else 0
+                if (xOdd != signBit) x = P.subtract(x)
+                return x
+            }
+
+            private fun decodePoint(bytes: ByteArray): Point? {
+                if (bytes.size != 32) return null
+                val signBit = (bytes[31].toInt() ushr 7) and 1
+                val copy = bytes.copyOf()
+                copy[31] = (copy[31].toInt() and 0x7F).toByte()
+                val y = fromLittleEndian(copy)
+                val x = recoverX(y, signBit) ?: return null
+                return Point(x, y, BigInteger.ONE, x.multiply(y).mod(P))
+            }
+
+            private fun add(a: Point, b: Point): Point {
+                val aVal = a.y.subtract(a.x).multiply(b.y.subtract(b.x)).mod(P)
+                val bVal = a.y.add(a.x).multiply(b.y.add(b.x)).mod(P)
+                val cVal = D2.multiply(a.t).mod(P).multiply(b.t).mod(P)
+                val dVal = a.z.multiply(b.z).shiftLeft(1).mod(P)
+                val e = bVal.subtract(aVal).mod(P)
+                val f = dVal.subtract(cVal).mod(P)
+                val g = dVal.add(cVal).mod(P)
+                val h = bVal.add(aVal).mod(P)
+                return Point(
+                    e.multiply(f).mod(P),
+                    g.multiply(h).mod(P),
+                    f.multiply(g).mod(P),
+                    e.multiply(h).mod(P),
+                )
+            }
+
+            private fun scalarMul(point: Point, scalar: BigInteger): Point {
+                var res = IDENTITY
+                var cur = point
+                var k = scalar
+                while (k.signum() > 0) {
+                    if (k.testBit(0)) res = add(res, cur)
+                    cur = add(cur, cur)
+                    k = k.shiftRight(1)
+                }
+                return res
+            }
+
+            private fun pointEquals(a: Point, b: Point): Boolean {
+                val xEq = a.x.multiply(b.z).subtract(b.x.multiply(a.z)).mod(P).signum() == 0
+                val yEq = a.y.multiply(b.z).subtract(b.y.multiply(a.z)).mod(P).signum() == 0
+                return xEq && yEq
+            }
+
+            fun verify(publicKey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
+                if (publicKey.size != 32 || signature.size != 64) return false
+                val rBytes = signature.copyOfRange(0, 32)
+                val sBytes = signature.copyOfRange(32, 64)
+                val rPoint = decodePoint(rBytes) ?: return false
+                val aPoint = decodePoint(publicKey) ?: return false
+                val s = fromLittleEndian(sBytes)
+                if (s >= L) return false
+                val digest = MessageDigest.getInstance("SHA-512").apply {
+                    update(rBytes)
+                    update(publicKey)
+                    update(message)
+                }.digest()
+                val h = fromLittleEndian(digest).mod(L)
+                val lhs = scalarMul(BASE, s)
+                val rhs = add(rPoint, scalarMul(aPoint, h))
+                return pointEquals(lhs, rhs)
+            }
+        }
+
         /** 读 latest.json：schema 不认识、缺必需的字段，都当没有可用的更新信息（抛 Failure，不崩） */
-        private fun parse(text: String): Info {
+        internal fun parse(text: String): Info {
             val j = runCatching { JSONObject(text) }.getOrNull() ?: throw Failure("更新信息读不懂")
             val schema = j.optInt("schema", 0)
             if (schema > SCHEMA) throw Failure("更新信息是新格式，去网页看看")

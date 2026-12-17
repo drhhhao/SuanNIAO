@@ -1,6 +1,7 @@
 package dev.suanniao
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
@@ -12,13 +13,15 @@ import android.widget.Toast
 /**
  * 系统「分享」菜单里的「蒜鸟」：在相册、微信、文件管理里选好文件分享过来，就发到电脑（见 FileSender）。
  * 只分享了一段文字（没有文件）就放进电脑剪贴板。
- * 看不见的界面：趁着还开着把文件打开（分享来的读权限只在它开着时有效），交给连接服务发，然后马上关掉。
+ * 为了防止第三方 App 静默拉起造成未确认外发，先弹一次确认框再打开文件流并发送。
  */
 class ShareActivity : Activity() {
 
     private var items: List<FileSender.Item> = emptyList()
+    private var uris: List<Uri> = emptyList()
     private var text: String? = null
     private var bound = false
+    private var dialog: AlertDialog? = null
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -36,14 +39,39 @@ class ShareActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val uris = sharedUris(intent)
+        uris = sharedUris(intent)
         if (uris.isEmpty()) {
             text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
-            if (text == null) return say("没有要发的文件").also { finish() }
+            if (text == null) {
+                say("没有要发的文件")
+                return finish()
+            }
+        }
+        val targetName = Computers.current(this)?.name ?: "电脑"
+        val preview = if (uris.isNotEmpty()) {
+            if (uris.size == 1) "将把 1 个文件发送到「$targetName」" else "将把 ${uris.size} 个文件发送到「$targetName」"
+        } else {
+            val snippet = text!!.trim().replace('\n', ' ').let { if (it.length > 60) it.take(60) + "…" else it }
+            "将把这段文字放进「$targetName」剪贴板：\n$snippet"
+        }
+        dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Light_Dialog_Alert)
+            .setTitle("发到电脑")
+            .setMessage(preview)
+            .setPositiveButton("发送") { _, _ -> sendConfirmed() }
+            .setNegativeButton("取消") { _, _ -> finish() }
+            .setOnCancelListener { finish() }
+            .show()
+    }
+
+    private fun sendConfirmed() {
+        if (uris.isEmpty()) {
             say("正在把这段文字发到电脑剪贴板…")
         } else {
             items = FileSender.open(this, uris)
-            if (items.isEmpty()) return say("这些文件打不开，没法发").also { finish() }
+            if (items.isEmpty()) {
+                say("这些文件打不开，没法发")
+                return finish()
+            }
             val skipped = uris.size - items.size
             say(
                 (if (items.size == 1) "正在发到电脑：${items[0].name}" else "正在发到电脑：${items.size} 个文件") +
@@ -57,6 +85,18 @@ class ShareActivity : Activity() {
             say("蒜鸟的连接服务开不起来，没发出去")
             done()
         }
+    }
+
+    override fun onDestroy() {
+        dialog?.dismiss()
+        dialog = null
+        if (bound) {
+            runCatching { unbindService(connection) }
+            bound = false
+        }
+        items.forEach { runCatching { it.input.close() } }
+        items = emptyList()
+        super.onDestroy()
     }
 
     private fun done() {

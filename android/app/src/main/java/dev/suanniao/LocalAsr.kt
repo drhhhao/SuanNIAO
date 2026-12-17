@@ -42,6 +42,8 @@ object LocalAsr {
     private const val TAIL_PAD_MS = 1000
     /** App 退到后台这么久没回来，就把模型从内存里放掉（约 200 MB） */
     private const val RELEASE_AFTER_MS = 3 * 60_000L
+    /** 豆包模式下退回用过本地模型后，空置这么久就释放回内存，避免长期常驻 ~200 MB */
+    const val DOUBAO_IDLE_RELEASE_MS = 60_000L
     private const val LOAD_TIMEOUT_MS = 30_000L
 
     interface Listener {
@@ -180,10 +182,10 @@ object LocalAsr {
         thread(name = "asr-load", isDaemon = true) { load(model) }
     }
 
-    /** App 退到后台时调用：过一阵还没回来就释放模型，回来时 preload 会取消释放。 */
-    fun releaseLater() {
+    /** App 退到后台或豆包健康运行时调用：过一阵还没用就释放模型，再次 preload 会取消释放。 */
+    fun releaseLater(delayMs: Long = RELEASE_AFTER_MS) {
         main.removeCallbacks(releaseIdle)
-        main.postDelayed(releaseIdle, RELEASE_AFTER_MS)
+        main.postDelayed(releaseIdle, delayMs)
     }
 
     /** 不用本地识别了（改用系统语音引擎）：马上释放模型，正在加载的加载完也不要。 */
@@ -505,12 +507,23 @@ object LocalAsr {
                 s.inputFinished()
                 val final = withEnding(decodeReady())
                 val seconds = (audioSamples - SAMPLE_RATE * TAIL_PAD_MS / 1000) / SAMPLE_RATE.toFloat()
-                Log.i(
-                    LinkService.TAG,
-                    "本地识别：录音 %.1f 秒，解码共 %d ms（RTF %.3f），收尾 %d ms：「%s」".format(
-                        seconds, decodeMs, decodeMs / 1000f / maxOf(seconds, 0.1f), SystemClock.uptimeMillis() - t, final,
-                    ),
-                )
+                val tailMs = SystemClock.uptimeMillis() - t
+                val rtf = decodeMs / 1000f / maxOf(seconds, 0.1f)
+                if (BuildConfig.DEBUG) {
+                    Log.i(
+                        LinkService.TAG,
+                        "本地识别：录音 %.1f 秒，解码共 %d ms（RTF %.3f），收尾 %d ms：「%s」".format(
+                            seconds, decodeMs, rtf, tailMs, final,
+                        ),
+                    )
+                } else {
+                    Log.i(
+                        LinkService.TAG,
+                        "本地识别：录音 %.1f 秒，解码共 %d ms（RTF %.3f），收尾 %d ms，%d 字".format(
+                            seconds, decodeMs, rtf, tailMs, final.length,
+                        ),
+                    )
+                }
                 done(final, micError)
             } catch (e: Exception) {
                 Log.e(LinkService.TAG, "本地识别出错", e)

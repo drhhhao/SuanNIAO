@@ -1,0 +1,565 @@
+import { Motion, Theme } from "./types.slint";
+import { Card, DangerButton, GhostButton, Icon, Muted, Page, PrimaryButton, ProgressBar, SettingRow, TitleButton, Toggle, Wordmark, WrapText } from "./widgets.slint";
+
+// ───────────────────────── 安装界面 ─────────────────────────
+
+// 安装界面左边的步骤：黑色块顺滑地移到正在做的那一步，做完的打勾
+component SetupSteps inherits Rectangle {
+    in property <[{ text: string, icon: image }]> items;
+    in property <int> current;
+    height: root.items.length * 38px - 2px;
+    Rectangle {
+        y: Math.max(0, Math.min(root.items.length - 1, root.current)) * 38px;
+        height: 36px;
+        border-radius: 10px;
+        background: Theme.ink;
+        animate y { duration: Motion.normal; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    }
+    for it[i] in root.items: step := Rectangle {
+        property <bool> selected: i == root.current;
+        property <bool> done: i < root.current;
+        y: i * 38px;
+        height: 36px;
+        Icon {
+            x: 10px;
+            size: 17px;
+            source: step.done ? @image-url("../icons/check.svg") : it.icon;
+            tint: step.selected ? Theme.ink-fg : step.done ? Theme.lime-dot : Theme.mut;
+            animate tint { duration: 250ms; }
+        }
+        Text {
+            x: 37px;
+            height: parent.height;
+            text: it.text;
+            color: step.selected ? Theme.ink-fg : step.done ? Theme.fg2 : Theme.mut;
+            font-size: 13.5px;
+            vertical-alignment: center;
+            animate color { duration: 250ms; }
+        }
+    }
+}
+
+// 装好了（青柠色圆里一个勾）、出错了（橙色圆里一个感叹号）：出现时勾轻轻放大
+component ResultMark inherits Rectangle {
+    in property <bool> warn: false;
+    property <bool> shown: false;
+    width: 56px;
+    height: 56px;
+    border-radius: 28px;
+    background: root.warn ? Theme.warn-bg : Theme.lime;
+    Icon {
+        source: root.warn ? @image-url("../icons/warn.svg") : @image-url("../icons/check.svg");
+        tint: root.warn ? Theme.warn-fg : Theme.lime-fg;
+        size: root.shown ? 28px : 14px;
+        animate size { duration: 320ms; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    }
+    init => {
+        root.shown = true;
+    }
+}
+
+// 安装、更新、卸载蒜鸟的窗口（`SuanNIAO.exe --setup` / `--uninstall`，见 ui/src/setup.rs）。
+// 和主界面一个样子：左边浅灰的一栏（小鸟、步骤），右边白底；系统的标题栏换成自己画的，只有最小化和关闭
+export component SetupWindow inherits Window {
+    // 别叫「蒜鸟」：新版主界面靠这个标题认出没挂版本号的旧主界面（win::running_ui）
+    title: root.mode == 2 ? "卸载蒜鸟" : "安装蒜鸟";
+    icon: @image-url("../../assets/icon.png");
+    width: 720px;
+    height: 460px;
+    default-font-family: "Microsoft YaHei UI";
+    background: Theme.win;
+    forward-focus: keys;
+
+    // 0 安装，1 更新（主界面下载好新版以后打开的：不问，直接装），2 卸载
+    in property <int> mode;
+    // 0 选项（卸载是确认），1 正在装，2 好了，3 出错了
+    in property <int> page;
+    in property <string> version;
+    // 要装到的文件夹里已经装着的版本：没装过是空的，装着但看不出版本是「?」
+    in property <string> installed;
+    // 这个安装包比装着的新（1）、一样（0）、旧（-1）
+    in property <int> compare: 1;
+    in property <string> folder;
+    // 「更改」选的文件夹装不了（要管理员权限）：说为什么
+    in property <string> folder-error;
+    // 换了文件夹、原来装着的那份会搬过去（装好新的删掉旧的）
+    in property <bool> moving;
+    // 设置在哪（卸载时没删设置，告诉用户还留在哪）
+    in property <string> data-folder;
+    in-out property <bool> desktop: true;
+    in-out property <bool> remove-data;
+    in property <float> progress;
+    in property <string> step-text;
+    in property <string> error;
+    // 正在装、正在卸载：关不了
+    in property <bool> busy;
+    // 同主界面（win::hook_main_window）
+    in property <bool> repaint-all;
+    in property <bool> custom-frame;
+    in property <bool> window-active: true;
+    callback start-setup();
+    callback change-folder();
+    callback launch();
+    callback finish();
+    callback minimize-window();
+    callback close-window();
+
+    // 两个窗口按钮一共多宽：每格 34px，关闭按钮那格伸到窗口右边
+    property <length> window-buttons-width: 34px * 2 + 12px;
+    // 左边的步骤、正在装时的大标题：安装 / 更新 / 重新安装
+    property <string> verb: root.installed == "" ? "安装" : root.compare > 0 ? "更新" : root.compare == 0 ? "重新安装" : "安装";
+    property <string> installed-name: root.installed == "?" ? "电脑上的蒜鸟" : root.installed;
+
+    // Windows 问鼠标在窗口的哪里（同主窗口）：最上面 64px 里没有按钮的地方是标题栏
+    public pure function title-hit(x: length, y: length) -> int {
+        if (y >= 64px || (root.custom-frame && x >= root.width - root.window-buttons-width)) {
+            return 0;
+        }
+        return 1;
+    }
+
+    // 盖满窗口、看不见的一层，只为 repaint-all 一翻就让整个窗口重画（同主窗口）
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: root.repaint-all ? #ffffff00 : #00000000;
+    }
+
+    // 回车：选项页开始装，装好了打开蒜鸟（卸载要用鼠标点）；Esc：没在装的时候关掉
+    keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Return) {
+                if (root.page == 0 && root.mode == 0) {
+                    root.start-setup();
+                    return accept;
+                }
+                if (root.page == 2 && root.mode == 0) {
+                    root.launch();
+                    return accept;
+                }
+                if (root.page == 2 && root.mode == 2) {
+                    root.finish();
+                    return accept;
+                }
+            }
+            if (event.text == Key.Escape && !root.busy && root.page != 1) {
+                root.finish();
+                return accept;
+            }
+            return reject;
+        }
+        HorizontalLayout {
+            // 左边一栏：和主界面的侧边栏一样
+            Rectangle {
+                width: 210px;
+                background: Theme.side;
+                Rectangle {
+                    x: parent.width - 1px;
+                    width: 1px;
+                    background: Theme.line;
+                }
+                VerticalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 18px;
+                    padding-bottom: 18px;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-bottom: 26px;
+                        spacing: 5px;
+                        alignment: start;
+                        Image {
+                            source: @image-url("../../assets/logo.svg");
+                            width: 28px;
+                            height: 28px;
+                        }
+                        Wordmark { }
+                        VerticalLayout {
+                            alignment: end;
+                            padding-bottom: 1px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.lime-dot;
+                            }
+                        }
+                    }
+                    SetupSteps {
+                        current: root.page == 0 ? 0 : root.page == 2 ? 2 : 1;
+                        items: root.mode == 2 ? [
+                            { text: "确认", icon: @image-url("../icons/help.svg") },
+                            { text: "卸载", icon: @image-url("../icons/trash.svg") },
+                            { text: "完成", icon: @image-url("../icons/check.svg") },
+                        ] : root.mode == 1 ? [
+                            { text: "下载新版本", icon: @image-url("../icons/download.svg") },
+                            { text: "更新", icon: @image-url("../icons/refresh.svg") },
+                            { text: "完成", icon: @image-url("../icons/check.svg") },
+                        ] : [
+                            { text: "选项", icon: @image-url("../icons/sliders.svg") },
+                            { text: root.verb, icon: @image-url("../icons/download.svg") },
+                            { text: "完成", icon: @image-url("../icons/check.svg") },
+                        ];
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+                    Text {
+                        text: "  版本 " + root.version;
+                        color: Theme.mut;
+                        font-size: 12px;
+                    }
+                }
+            }
+            // 右边：一页一页换（淡入）
+            Rectangle {
+                horizontal-stretch: 1;
+                // 安装：要装到哪、桌面上要不要放一个
+                if root.page == 0 && root.mode != 2: Page {
+                    VerticalLayout {
+                        padding-left: 40px;
+                        padding-right: 40px;
+                        padding-top: 58px;
+                        padding-bottom: 26px;
+                        Muted {
+                            text: root.installed == "" ? "欢迎" : root.installed == "?" ? "电脑上已经装着蒜鸟" : "电脑上装着蒜鸟 " + root.installed;
+                            font-size: 13px;
+                        }
+                        Rectangle {
+                            height: 4px;
+                        }
+                        Text {
+                            text: root.installed == "" ? "安装蒜鸟" : root.compare > 0 ? "更新蒜鸟" : root.compare == 0 ? "重新安装蒜鸟" : "电脑上的蒜鸟更新";
+                            color: Theme.fg;
+                            font-size: 30px;
+                            font-weight: 700;
+                            letter-spacing: -0.4px;
+                        }
+                        Rectangle {
+                            height: 10px;
+                        }
+                        WrapText {
+                            text: root.installed == "" ? "把手机变成电脑的触控板、快捷键和语音输入。蓝牙或局域网连接，不用装驱动。"
+                                : root.compare > 0 ? root.installed-name + " 会换成 " + root.version + "。按键布局、设置都会留着，开着的蒜鸟会先关掉。"
+                                : root.compare == 0 ? "电脑上已经是这个版本（" + root.version + "），会把程序文件重新放一遍。按键布局、设置都会留着。"
+                                : root.installed-name + " 比这个安装包（" + root.version + "）新。继续安装会换成 " + root.version + "，按键布局、设置都会留着。";
+                            font-size: 13.5px;
+                        }
+                        Rectangle {
+                            height: 22px;
+                        }
+                        Card {
+                            VerticalLayout {
+                                SettingRow {
+                                    first: true;
+                                    label: root.moving ? "搬到" : "装在";
+                                    note: root.folder;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        GhostButton {
+                                            text: "更改";
+                                            small: true;
+                                            clicked => {
+                                                root.change-folder();
+                                            }
+                                        }
+                                    }
+                                }
+                                SettingRow {
+                                    label: "在桌面放一个「蒜鸟」";
+                                    note: "开始菜单里总会有一个。";
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Toggle {
+                                            checked <=> root.desktop;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Muted {
+                                    text: root.folder-error != "" ? root.folder-error
+                                        : root.moving ? "原来位置上的蒜鸟装好后删掉，设置都留着。"
+                                        : "只给当前用户安装，不用管理员权限。";
+                                    color: root.folder-error != "" ? Theme.warn-fg : Theme.mut;
+                                }
+                            }
+                            GhostButton {
+                                text: "取消";
+                                clicked => {
+                                    root.finish();
+                                }
+                            }
+                            PrimaryButton {
+                                text: root.installed == "" ? "安装" : root.compare > 0 ? "更新" : root.compare == 0 ? "重新安装" : "仍然安装";
+                                has-icon: true;
+                                icon-after: true;
+                                icon: @image-url("../icons/right.svg");
+                                clicked => {
+                                    root.start-setup();
+                                }
+                            }
+                        }
+                    }
+                }
+                // 卸载：确认，要不要连设置一起删
+                if root.page == 0 && root.mode == 2: Page {
+                    VerticalLayout {
+                        padding-left: 40px;
+                        padding-right: 40px;
+                        padding-top: 58px;
+                        padding-bottom: 26px;
+                        Muted {
+                            text: root.installed == "" || root.installed == "?" ? "蒜鸟" : "蒜鸟 " + root.installed;
+                            font-size: 13px;
+                        }
+                        Rectangle {
+                            height: 4px;
+                        }
+                        Text {
+                            text: "卸载蒜鸟";
+                            color: Theme.fg;
+                            font-size: 30px;
+                            font-weight: 700;
+                            letter-spacing: -0.4px;
+                        }
+                        Rectangle {
+                            height: 10px;
+                        }
+                        WrapText {
+                            text: "会先关掉开着的蒜鸟（包括托盘里的后台），再删掉程序和开始菜单、桌面上的「蒜鸟」。";
+                            font-size: 13.5px;
+                        }
+                        Rectangle {
+                            height: 22px;
+                        }
+                        Card {
+                            VerticalLayout {
+                                SettingRow {
+                                    first: true;
+                                    label: "装在";
+                                    note: root.folder;
+                                }
+                                SettingRow {
+                                    label: "同时删掉设置和日志";
+                                    note: "布局、备份、日志。不删的话重装还能接着用";
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Toggle {
+                                            checked <=> root.remove-data;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+                            GhostButton {
+                                text: "取消";
+                                clicked => {
+                                    root.finish();
+                                }
+                            }
+                            DangerButton {
+                                text: "卸载";
+                                clicked => {
+                                    root.start-setup();
+                                }
+                            }
+                        }
+                    }
+                }
+                // 正在装、正在卸载
+                if root.page == 1: Page {
+                    VerticalLayout {
+                        padding-left: 40px;
+                        padding-right: 40px;
+                        padding-top: 58px;
+                        padding-bottom: 58px;
+                        alignment: center;
+                        spacing: 16px;
+                        Text {
+                            text: root.mode == 2 ? "正在卸载蒜鸟" : root.mode == 1 || root.verb == "更新" ? "正在更新到 " + root.version : "正在" + root.verb + "蒜鸟 " + root.version;
+                            color: Theme.fg;
+                            font-size: 24px;
+                            font-weight: 700;
+                        }
+                        ProgressBar {
+                            value: root.progress;
+                        }
+                        Muted {
+                            text: root.step-text;
+                        }
+                    }
+                }
+                // 好了
+                if root.page == 2: Page {
+                    VerticalLayout {
+                        padding-left: 40px;
+                        padding-right: 40px;
+                        padding-top: 58px;
+                        padding-bottom: 26px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            ResultMark { }
+                        }
+                        Rectangle {
+                            height: 18px;
+                        }
+                        Text {
+                            text: root.mode == 2 ? "卸载好了" : root.mode == 1 || root.verb == "更新" ? "已经更新到 " + root.version : "装好了";
+                            color: Theme.fg;
+                            font-size: 30px;
+                            font-weight: 700;
+                            letter-spacing: -0.4px;
+                        }
+                        Rectangle {
+                            height: 10px;
+                        }
+                        WrapText {
+                            text: root.mode == 2 ? (root.remove-data ? "蒜鸟和它的设置都从这台电脑上删掉了。" : "设置还留在 " + root.data-folder + "，以后重新安装蒜鸟还能接着用。")
+                                : root.mode == 1 ? "蒜鸟马上就打开。"
+                                : "开始菜单里有「蒜鸟」" + (root.desktop ? "，桌面上也放了一个" : "") + "。第一次打开时有使用教程，带你把手机连上。";
+                            font-size: 13.5px;
+                        }
+                        Rectangle {
+                            vertical-stretch: 2;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+                            if root.mode == 0: GhostButton {
+                                text: "完成";
+                                clicked => {
+                                    root.finish();
+                                }
+                            }
+                            if root.mode == 0: PrimaryButton {
+                                text: "打开蒜鸟";
+                                has-icon: true;
+                                icon-after: true;
+                                icon: @image-url("../icons/right.svg");
+                                clicked => {
+                                    root.launch();
+                                }
+                            }
+                            if root.mode == 2: PrimaryButton {
+                                text: "完成";
+                                clicked => {
+                                    root.finish();
+                                }
+                            }
+                        }
+                    }
+                }
+                // 出错了：说清楚为什么，可以重试
+                if root.page == 3: Page {
+                    VerticalLayout {
+                        padding-left: 40px;
+                        padding-right: 40px;
+                        padding-top: 58px;
+                        padding-bottom: 26px;
+                        Rectangle {
+                            vertical-stretch: 1;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            ResultMark {
+                                warn: true;
+                            }
+                        }
+                        Rectangle {
+                            height: 18px;
+                        }
+                        Text {
+                            text: root.mode == 2 ? "没卸载完" : root.mode == 1 ? "没更新成" : "没装好";
+                            color: Theme.fg;
+                            font-size: 30px;
+                            font-weight: 700;
+                            letter-spacing: -0.4px;
+                        }
+                        Rectangle {
+                            height: 10px;
+                        }
+                        WrapText {
+                            text: root.error;
+                            font-size: 13.5px;
+                        }
+                        Rectangle {
+                            vertical-stretch: 2;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+                            GhostButton {
+                                text: "关闭";
+                                clicked => {
+                                    root.finish();
+                                }
+                            }
+                            PrimaryButton {
+                                text: "重试";
+                                has-icon: true;
+                                icon: @image-url("../icons/refresh.svg");
+                                clicked => {
+                                    root.start-setup();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 窗口按钮：最小化、关闭（正在装的时候关不了）
+    Rectangle {
+        visible: root.custom-frame;
+        x: root.width - root.window-buttons-width;
+        y: 0;
+        width: root.window-buttons-width;
+        height: 64px;
+        TitleButton {
+            x: 0;
+            height: parent.height;
+            icon: @image-url("../icons/win-min.svg");
+            active: root.window-active;
+            clicked => {
+                root.minimize-window();
+            }
+        }
+        TitleButton {
+            x: 34px;
+            height: parent.height;
+            extra-right: root.window-buttons-width - 34px * 2;
+            icon: @image-url("../icons/win-close.svg");
+            danger: true;
+            active: root.window-active;
+            enabled: !root.busy;
+            clicked => {
+                root.close-window();
+            }
+        }
+    }
+}

@@ -6,9 +6,16 @@
 
 把小米 13 变成电脑的触控板、快捷键面板和语音输入。手机和电脑通过蓝牙或局域网连接；语音在手机上识别成文字（默认联网用豆包识别，也可以下载本地模型、不联网），只把文字发给电脑。方案见上一级目录的 `方案.md`。
 
-## 当前版本：电脑端 0.7.22 · 手机端 0.9.22
+## 当前版本：电脑端 0.7.23 · 手机端 0.9.23
 
-- 手机端 0.9.22：语音识别加「豆包识别 · 最准」（用户 2026-11-03 定：选项 B 公开发布、做成可选、排在本地模型上面、用不了退回本地）。详见下面「豆包云端识别」。
+- 电脑端 0.7.23 · 手机端 0.9.23：全面稳定性、性能、安全与代码结构优化（合并未发布的 0.9.22 豆包识别与模型分包下载一并发布）。
+  - **语音流式改字与可靠性**：`hello` 协商 `textAck`（语音文字送达确认与断线救回）和 `textDel`（`text` 消息原子退格 `del`）；`VoiceButton.computeLiveEdit` 支持最长 200 字豆包二/三遍纠错与 `lockedLen` 跨光标边界对齐，不再误切 `offline` 弹假暂存；`DoubaoAsr` 去掉 `NET_CAPABILITY_VALIDATED` 强校验、绕过系统 HTTP 代理（`Proxy.NO_PROXY`）、首连超时 5s、收尾保留云端结果、长句中途退本地保留云端前缀续写，并改为按需加载本地模型 + 60 秒空闲释放（实机 RSS 从 ~427 MB 降至 ~242 MB）。
+  - **连接与后台稳定性**：`LinkService` 蓝牙与局域网统一异步写线程、`Conn` 队列同步关闭与单调序号救回（堵住对端断开时的写线程泄漏）、息屏离线退避拉长、支持热点/USB 共享网卡识别；PC 端 `BtConn` 5s 写超时保护、蓝牙图片 4 KB 分块与让路、`WM_POWERBROADCAST` + 蓝牙适配器监管自愈；`pc/core` 与 `pc/ui` 的局域网控制改用命名管道（UI 端专用串行线程 `lan-pipe-ui`，服务端 `PIPE_UNLIMITED_INSTANCES` + 并发许可 + 有界超时）。
+  - **触控板与系统开销**：`playout.rs` 增加断线/重连与空闲重置及连续偏移重置，限制单次尖峰滞后；`input.rs` 改用 `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` 1ms 调度并修正多屏 `GetClipCursor` 相对模式误判；`state.rs` 语音/退格记录改用 `update_status_soon()` 合批写盘，空闲不再每 5 秒无条件写 `status.json`（UI 改用 PID 判活）；`pc/config` `write_json` 改用跨进程文件锁 + `pid.nanos.seq.tmp` 唯一临时文件。
+  - **隐私与更新安全**：Release 日志脱敏（剪贴板与语音仅记字数与状态）；Android `Updater.kt` 补齐纯 Kotlin RFC 8032 Ed25519 `latest.json.sig` 验签与 `sameSignerCheck` fail-closed；Android 正式版开启 R8 + shrinkResources（`proguard-rules.pro`）；`release.yml` CI 增加双端单测。
+  - **代码拆分**：Android 拆分 `MainMenu.kt` / `MainLayoutEdit.kt` / `MainWidgets.kt` / `TutorialScenes.kt` / `TutorialWidgets.kt`；PC UI 拆分 `layout_ui.rs` / `mapping_ui.rs` 与 `ui/*.slint` 独立页面组件。
+
+- 手机端 0.9.22（合入 0.9.23 发布）：语音识别加「豆包识别 · 最准」（用户 2026-11-03 定：选项 B 公开发布、做成可选、排在本地模型上面、用不了退回本地）。详见下面「豆包云端识别」。
   - 新文件 `DoubaoAsr.kt`；`LocalAsr` 加 `Dictating` 接口、`Listener.onFallback`、`Dictation(external = true)`（`push` / `endInput`，声音由别人送进来）；`VoiceButton.cloud`，`LocalPress` 按 cloud 选 `DoubaoAsr.Dictation` 或 `LocalAsr.Dictation`，`onFallback` → `onNotice`；菜单 `asr_engine = "doubao"`（`ASR_DOUBAO`），`chosenModel()` 这时是退回用的本地模型，照样预加载；选了豆包 `applyVoiceSettings` 调 `DoubaoAsr.ensureRegistered`。
   - 新依赖：OkHttp 4.12.0（带 Okio）、Concentus 1.0.2（纯 Java Opus 编码），许可证加进 `assets/licenses.txt`。安装包多约 1 MB。
   - 同一版还把安装包里的模型拿掉了（用户 2026-11-03：「模型打包成一个包，只在模型变化时才上传」「老用户自己选」「默认豆包，引导里说清楚」「豆包用不了主动提示下载本地模型」）。详见下面「本地模型另外下载」。

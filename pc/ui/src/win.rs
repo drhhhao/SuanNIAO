@@ -22,7 +22,7 @@ use windows::Win32::Devices::Bluetooth::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HGLOBAL, HWND, LPARAM,
-    LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+    LRESULT, POINT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetUpdateRect, InvalidateRect, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -597,6 +597,19 @@ pub fn window_command(command: WindowCommand) {
 /// 后台在跑没有（后台启动时会占一个固定名字的互斥量）。
 pub fn core_running() -> bool {
     mutex_exists(CORE_LOCK)
+}
+
+/// 指定 PID 的进程现在是否还活着（用于判断 status.json 是否属于当前正在跑的后台进程，不依赖高频写盘心跳）。
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        let _ = CloseHandle(process);
+        alive
+    }
 }
 
 fn mutex_exists(name: PCWSTR) -> bool {

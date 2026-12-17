@@ -60,7 +60,7 @@ import kotlin.math.sin
  */
 class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.Host, Updater.Host {
 
-    private var link: LinkService? = null
+    internal var link: LinkService? = null
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val service = (binder as LinkService.LocalBinder).service
@@ -79,32 +79,33 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     override val context: Context get() = this
-    private val prefs by lazy { getSharedPreferences(LinkService.PREFS, MODE_PRIVATE) }
-    private val main = Handler(Looper.getMainLooper())
-    private val palette by lazy { Ui.palette(this) }
+    internal val prefs by lazy { getSharedPreferences(LinkService.PREFS, MODE_PRIVATE) }
+    internal val main = Handler(Looper.getMainLooper())
+    internal val palette by lazy { Ui.palette(this) }
 
-    private lateinit var root: FrameLayout
+    internal lateinit var root: FrameLayout
     private lateinit var content: LinearLayout
-    private lateinit var overlays: Overlays
-    private lateinit var setup: Setup
+    internal lateinit var overlays: Overlays
+    internal lateinit var setup: Setup
     /** 检查更新（Updater.kt） */
-    private lateinit var updater: Updater
+    internal lateinit var updater: Updater
 
     /** 顶栏右边那行：平时是连接状态，按了键、有提示时临时换上去 */
     private lateinit var readout: Ui.Readout
     /** 锁定录音时顶栏常驻的「录音中 · 点此结束」 */
     private lateinit var recPill: TextView
-    private lateinit var brand: ImageView
+    internal lateinit var brand: ImageView
     /** 方案多于一个时品牌名旁边常驻的方案名 */
-    private lateinit var profileTag: TextView
-    private lateinit var menuButton: ImageView
+    internal lateinit var profileTag: TextView
+    internal lateinit var menuButton: ImageView
     /** 调整布局时顶栏换成：取消、提示、对齐 / 自由、完成 */
-    private lateinit var cancelButton: TextView
-    private lateinit var snapSwitch: SnapSwitch
-    private lateinit var doneButton: TextView
-    private lateinit var tabs: LinearLayout
+    internal lateinit var cancelButton: TextView
+    internal lateinit var snapSwitch: SnapSwitch
+    internal lateinit var doneButton: TextView
+    internal lateinit var tabs: LinearLayout
     private lateinit var tabScroller: HorizontalScrollView
-    private lateinit var grid: GridLayoutView
+    internal lateinit var grid: GridLayoutView
+    internal val gridReady get() = ::grid.isInitialized
     /** 顶栏下面的横幅：没连上电脑、按键已暂停等 */
     private lateinit var bannerBox: FrameLayout
     private lateinit var bannerDot: StatusDot
@@ -112,10 +113,10 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     private lateinit var bannerSub: TextView
     private lateinit var bannerAction: TextView
 
-    private var status = LinkService.Status(Phase.OFF, null)
+    internal var status = LinkService.Status(Phase.OFF, null)
     /** 还没从服务拿到过状态（刚打开）：先不把按键变淡，免得每次打开都闪一下 */
     private var statusKnown = false
-    private val connected get() = status.connected
+    internal val connected get() = status.connected
     /** 从什么时候开始没连上：超过一会儿才出横幅，刚打开 App 正在连的那一两秒不吓人 */
     private var offlineSince = SystemClock.uptimeMillis()
     private val bannerRecheck = Runnable {
@@ -124,10 +125,10 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
     private var bannerKey: String? = null
     private var bannerAnim: ValueAnimator? = null
-    private var resumed = false
+    internal var resumed = false
 
     /** 电脑上暂停了按键映射（按键变淡、按了不发，横幅写着） */
-    private var mappingPaused = false
+    internal var mappingPaused = false
     private var profileId: String? = null
     private var lastSpotName = ""
     private var lastSpotAt = 0L
@@ -138,46 +139,47 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     private var tabsSignature = ""
 
     /** 正在调整布局（null = 没在调） */
-    private var editor: LayoutEditor? = null
-    private var editPageId = ""
-    private var editChanged = false
+    internal var editor: LayoutEditor? = null
+    internal var editPageId = ""
+    internal var editChanged = false
     /** 已经发给电脑、等它回话 */
-    private var saving = false
+    internal var saving = false
     /** 调整期间电脑推来的配置：先存着，调完再用（那时再回执） */
-    private var pendingConfig: JSONObject? = null
+    internal var pendingConfig: JSONObject? = null
     /** 没连上时调好的布局：存在手机上，连上后自动发给电脑；在那之前盖在电脑的配置上显示 */
-    private var pendingLayout: JSONObject? = null
+    internal var pendingLayout: JSONObject? = null
     /** pendingLayout 是给哪台电脑调的（Computers 的编号）：切到别的电脑时不发、也不盖上去 */
-    private var pendingLayoutPc: String? = null
-    private fun pendingLayoutHere(): JSONObject? = pendingLayout?.takeIf { pendingLayoutPc == null || pendingLayoutPc == Computers.load(this).current }
-    private var layoutInFlight = false
-    private val saveTimeout = Runnable {
+    internal var pendingLayoutPc: String? = null
+    internal fun pendingLayoutHere(): JSONObject? = pendingLayout?.takeIf { pendingLayoutPc == null || pendingLayoutPc == Computers.load(this).current }
+    internal var layoutInFlight = false
+    internal val saveTimeout = Runnable {
         if (saving) {
             saving = false
             updateEditBar()
             say("电脑没有回应，布局没保存（电脑端可能是旧版本）")
         }
     }
-    private val pendingLayoutTimeout = Runnable {
+    internal val pendingLayoutTimeout = Runnable {
         if (layoutInFlight) {
             layoutInFlight = false
             say("电脑没有回应，调好的布局还存在手机上，下次连上再发")
         }
     }
 
-    private var config: JSONObject = JSONObject(DEFAULT_CONFIG)
+    internal var config: JSONObject = JSONObject(DEFAULT_CONFIG)
     private var configText = ""
     private var configPendingText = ""
-    private var pageIndex = 0
+    internal var pageIndex = 0
     /** 触控板和语音换布局时尽量复用（换页时也留着），免得正在输入的字、正在说的话丢掉 */
     private val reusable = mutableMapOf<String, View>()
     /** 顶栏右边正在显示临时消息（按了什么键、提示）时，状态变化不要覆盖它 */
-    private var detailPinned = false
-    private val clearDetail = Runnable { detailPinned = false; showBase(animate = true) }
+    internal var detailPinned = false
+    internal val clearDetail = Runnable { detailPinned = false; showBase(animate = true) }
 
-    private var menuSheet: Overlays.Sheet? = null
+    internal var menuSheet: Overlays.Sheet? = null
+    private var lastBlockedAt = 0L
     /** 顶栏「蒜鸟」旁边的电脑按钮、「切换电脑」面板（见 ComputerSwitcher） */
-    private lateinit var pcButton: PcButton
+    internal lateinit var pcButton: PcButton
     private lateinit var switcher: ComputerSwitcher
     /** 刚点了切换：切到的那台、切换前那台的编号。连上了说一声；8 秒没连上给「换回」 */
     private var switching: Pair<Computer, String?>? = null
@@ -191,15 +193,15 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
     private val computersChanged: () -> Unit = { main.post { onComputersChanged() } }
     /** 菜单关掉后留着的那些行，下次打开接着用 */
-    private var menuBody: LinearLayout? = null
-    private var pendingSheet: Overlays.Sheet? = null
+    internal var menuBody: LinearLayout? = null
+    internal var pendingSheet: Overlays.Sheet? = null
     /** 断线期间新存了话：连上、说完后要问一次 */
-    private var pendingFresh = false
-    private var discardArmed = false
-    private var aboutOpen = false
-    private var debugOpen = false
-    private var latencyText: String? = null
-    private var memText: String? = null
+    internal var pendingFresh = false
+    internal var discardArmed = false
+    internal var aboutOpen = false
+    internal var debugOpen = false
+    internal var latencyText: String? = null
+    internal var memText: String? = null
     /** 发文件的进度上次在顶上显示的时刻 */
     private var lastFileFlash = 0L
     private var versionWarned = false
@@ -366,7 +368,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         releaseKeys()
         // 后台录不了音：正在说的话当作说完了；本地语音模型过一阵还没回来就从内存放掉
         reusable.values.forEach { (it as? VoiceButton)?.stopListening() }
-        LocalAsr.releaseLater()
+        if (cloudChosen()) LocalAsr.releaseLater(LocalAsr.DOUBAO_IDLE_RELEASE_MS) else LocalAsr.releaseLater()
         link?.listener = null
         unbindService(connection)
         // link 留着不清：服务是前台服务还在跑，松手后还在收尾的那一段字照样能发出去（发不出去会存到手机上）
@@ -456,7 +458,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 扫码绑定过电脑（而且电脑上没解除绑定） */
-    private fun lanBound(): Boolean = LanBinding.load(this)?.revoked == false
+    internal fun lanBound(): Boolean = LanBinding.load(this)?.revoked == false
 
     override fun lanName(): String? = LanBinding.load(this)?.takeIf { !it.revoked }?.name
 
@@ -513,7 +515,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 菜单里「发文件到电脑」：系统的选文件界面，能多选 */
-    private fun pickFiles() {
+    internal fun pickFiles() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
             .addCategory(Intent.CATEGORY_OPENABLE)
             .setType("*/*")
@@ -844,7 +846,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         if (Computers.load(this).list.isEmpty()) scanComputer() else showComputers()
     }
 
-    private fun showComputers() {
+    internal fun showComputers() {
         if (editor != null) return
         switcher.show()
     }
@@ -880,7 +882,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     // ───────── 界面骨架：顶栏 + 横幅 + 页面标签 + 网格，最上面一层是浮层 ─────────
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    internal fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private fun buildShell(): View {
         root = FrameLayout(this).apply { setBackgroundColor(palette.bg) }
@@ -963,7 +965,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
             setOnClickListener { showMenu() }
         }
         cancelButton = chipButton("取消") { cancelEditing() }
-        snapSwitch = SnapSwitch(this).apply {
+        snapSwitch = SnapSwitch(this, palette, resources.displayMetrics.density).apply {
             visibility = View.GONE
             setOnClickListener { toggleSnap() }
         }
@@ -1008,7 +1010,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     /** 横幅：左边一个状态点，中间标题和一行说明，右边一个按钮 */
     private fun buildBanner(): View {
-        bannerDot = StatusDot(this)
+        bannerDot = StatusDot(this, palette)
         bannerTitle = TextView(this).apply {
             setTextColor(palette.fg)
             typeface = Ui.font(context, 850)
@@ -1084,7 +1086,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
      * 用当前 config 重建页面标签和网格。force=false 时配置没变就什么都不做（重连时不打断正在输入的字）。
      * animate=false：布局变了也不播入场动画（刚在手机上调完布局，模块已经在新位置上了）。
      */
-    private fun applyConfig(force: Boolean = false, animate: Boolean = true) {
+    internal fun applyConfig(force: Boolean = false, animate: Boolean = true) {
         if (editor != null) return // 调整布局时不重建，调完再用
         val serialized = config.toString()
         val pendingText = pendingLayoutHere()?.toString().orEmpty()
@@ -1230,6 +1232,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
             longRepeatIntervalMs = longRepeatIntervalMs,
             paused = paused,
             onTrigger = { buttonId, trigger, seq, heldMs ->
+                lockVoicePrefixes()
                 val msg = JSONObject().put("t", "button").put("id", buttonId).put("trigger", trigger)
                 // 连发、重复长按：第几下、手机上的时刻（电脑跟不上时据此跳过过时的几下）、按住多久了（光标加速用）
                 if (seq >= 0) msg.put("seq", seq).put("ts", SystemClock.uptimeMillis())
@@ -1239,6 +1242,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
                 sent
             },
             onHold = { buttonId, down ->
+                lockVoicePrefixes()
                 val sent = link?.send(JSONObject().put("t", "hold").put("id", buttonId).put("down", down)) == true
                 if (sent && down) flash("按住 $label", 1400)
                 sent
@@ -1304,7 +1308,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 方案：多于一个时品牌名旁常驻方案名；换了方案在屏幕中间浮出大号方案名，明显震一下 */
-    private fun updateProfile(p: JSONObject?) {
+    internal fun updateProfile(p: JSONObject?) {
         val id = p?.optString("id").orEmpty()
         val name = profileTitle(p?.optString("name").orEmpty())
         val count = p?.optInt("count", 1) ?: 1
@@ -1368,7 +1372,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     override fun onLinkStatus(status: LinkService.Status) = applyStatus(status)
 
     /** 电脑的名字：电脑 hello 里说的，没有就用蓝牙名、选电脑时记下的名字 */
-    private fun pcName(): String? = link?.pcLabel() ?: status.pcName ?: savedName()
+    internal fun pcName(): String? = link?.pcLabel() ?: status.pcName ?: savedName()
 
     private fun updateOfflineLook() {
         val off = statusKnown && !connected
@@ -1383,7 +1387,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 平时顶栏右边显示的：连上了是电脑名，没连上是为什么；调整布局时是操作提示 */
-    private fun baseText(): String = when {
+    internal fun baseText(): String = when {
         editor != null -> editHint()
         connected -> "已连接 · ${status.via ?: "电脑"}"
         status.phase == Phase.OFF && link?.stoppedByUser == true -> "已断开"
@@ -1398,7 +1402,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     /** 没连上已经超过一会儿（刚打开 App 正在连的那一两秒不算） */
     private fun offlineLong() = statusKnown && !connected && SystemClock.uptimeMillis() - offlineSince >= OFFLINE_GRACE_MS
 
-    private fun showBase(animate: Boolean) {
+    internal fun showBase(animate: Boolean) {
         if (detailPinned) return
         val hot = editor == null && !connected && statusKnown && (offlineLong() || status.phase != Phase.CONNECTING)
         readout.set(baseText(), hot = hot, animate = animate)
@@ -1445,7 +1449,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 横幅出现、消失时高度平滑地变（网格跟着变矮、变高）；调整布局时不动，免得网格跳 */
-    private fun updateBanner() {
+    internal fun updateBanner() {
         if (editor != null) return
         val spec = bannerSpec()
         if (spec != null) {
@@ -1560,337 +1564,9 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         flash("正在连接…", 2000)
     }
 
-    private fun disconnect() {
+    internal fun disconnect() {
         link?.stopLink()
         releaseKeys()
-    }
-
-    // ───────── 没发出去的话：存在手机上，连上后问发不发 ─────────
-
-    private fun pendingText(): String = prefs.getString(KEY_PENDING_TEXT, "").orEmpty()
-
-    private fun count(text: String) = text.codePointCount(0, text.length)
-
-    /** 语音没发出去的字，接在之前没发的后面存起来 */
-    private fun stash(text: String) {
-        val old = pendingText()
-        val joined = when {
-            old.isEmpty() -> text
-            old.last().code < 128 && old.last().isLetterOrDigit() && text.first().code < 128 && text.first().isLetterOrDigit() -> "$old $text"
-            else -> old + text
-        }
-        prefs.edit().putString(KEY_PENDING_TEXT, joined).apply()
-        pendingFresh = true
-        updateBanner()
-        menuSheet?.refresh()
-        pendingSheet?.refresh()
-        if (!connected) say("未连接电脑 · 说的 ${count(joined)} 字存在手机上了，连上后可以发")
-    }
-
-    private fun clearPending() {
-        prefs.edit().remove(KEY_PENDING_TEXT).apply()
-        pendingFresh = false
-        updateBanner()
-        menuSheet?.refresh()
-    }
-
-    /** 连上了、说完了：有没发出去的话就弹面板问（force = 刚连上，不管之前问没问过） */
-    private fun maybeOfferPending(force: Boolean) {
-        if (!connected || pendingText().isEmpty()) return
-        if (!force && !pendingFresh) return
-        if (!resumed || editor != null || overlays.isOpen || anyVoiceBusy()) return
-        showPendingSheet()
-    }
-
-    private fun showPendingSheet() {
-        pendingSheet?.takeIf { !it.closed }?.let { it.refresh(); return }
-        pendingFresh = false
-        discardArmed = false
-        lateinit var sheet: Overlays.Sheet
-        sheet = overlays.sheet build@{
-            val text = pendingText()
-            if (text.isEmpty()) {
-                header("没有没发出去的话")
-                return@build
-            }
-            header(
-                "刚才说的 ${count(text)} 字没发出去",
-                if (connected) "打在电脑当前的窗口里" else "连上后才能发送，可以先复制",
-            )
-            view(overlays.text(text, 15f, 650, palette.fg).apply {
-                setLineSpacing(dp(3).toFloat(), 1f)
-                maxLines = 10
-                ellipsize = TextUtils.TruncateAt.END
-                background = Ui.round(palette.bg, dp(16).toFloat())
-                setPadding(dp(16), dp(14), dp(16), dp(14))
-                setTextIsSelectable(true)
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(20), dp(4), dp(20), dp(4)) })
-            buttons(
-                Btn(if (discardArmed) "确定丢弃？" else "丢弃", Style.DANGER) {
-                    if (discardArmed) {
-                        clearPending()
-                        sheet.dismiss()
-                        flash("已丢弃", 1600)
-                    } else {
-                        discardArmed = true
-                        sheet.refresh()
-                        main.postDelayed({
-                            if (discardArmed && !sheet.closed) {
-                                discardArmed = false
-                                sheet.refresh()
-                            }
-                        }, 3000)
-                    }
-                },
-                Btn("复制") {
-                    getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("蒜鸟", text))
-                    flash("已复制 ${count(text)} 字", 1600)
-                },
-                Btn(if (connected) "发送" else "未连接", Style.PRIMARY, enabled = connected) { sendPending(sheet) },
-            )
-        }
-        sheet.onDismiss = { if (pendingSheet === sheet) pendingSheet = null }
-        pendingSheet = sheet
-    }
-
-    private fun sendPending(sheet: Overlays.Sheet) {
-        val text = pendingText()
-        if (text.isEmpty()) return sheet.dismiss()
-        if (link?.send(JSONObject().put("t", "text").put("s", text)) == true) {
-            clearPending()
-            sheet.dismiss()
-            Ui.buzz(root, Ui.Buzz.CONFIRM)
-            flash("已发送 ${count(text)} 字", 1800)
-        } else {
-            Ui.buzz(root, Ui.Buzz.REJECT)
-            say("没发出去：未连接电脑")
-            sheet.refresh()
-        }
-    }
-
-    // ───────── ⋯ 菜单（自绘的底部面板） ─────────
-
-    private fun showMenu() {
-        if (overlays.isOpen) return
-        lateinit var sheet: Overlays.Sheet
-        sheet = overlays.sheet(menuBody) { buildMenu(this) }
-        menuBody = sheet.body
-        sheet.onDismiss = { if (menuSheet === sheet) menuSheet = null }
-        menuSheet = sheet
-    }
-
-    private fun buildMenu(s: Overlays.Sheet) = with(s) {
-        header("蒜鸟", if (connected) "已连接 · ${pcName() ?: "电脑"}" + (status.via?.let { " · $it" } ?: "") else baseText())
-        val pending = pendingText()
-        if (pending.isNotEmpty()) {
-            row("刚才没发出去的 ${count(pending)} 字", if (connected) "发送、复制或丢弃" else "连上后发送，或先复制") {
-                s.dismiss()
-                showPendingSheet()
-            }
-        }
-        row("调整布局", "拖动模块、改大小") {
-            s.dismiss()
-            startEditing()
-        }
-        val pend = link?.pendingEnabled
-        toggle(
-            "暂停按键",
-            when {
-                pend != null -> if (pend) "正在恢复…" else "正在暂停…"
-                !connected -> "连上电脑后才能用"
-                mappingPaused -> "已暂停 · 触控板和语音照常"
-                else -> "触控板和语音照常"
-            },
-            checked = if (pend != null) !pend else mappingPaused,
-            enabled = connected && pend == null,
-        ) { on -> requestEnabled(!on) }
-        row("发文件到电脑", if (connected) "照片、文档，相册里分享也行" else "连上电脑后才能用", enabled = connected) {
-            s.dismiss()
-            pickFiles()
-        }
-
-        section("语音识别")
-        val engine = VoiceEngine.get(this@MainActivity)
-        val models = LocalAsr.models(this@MainActivity)
-        val model = chosenModel()
-        radio("豆包识别 · 最准", if (models.isNotEmpty()) "联网 · 没网自动用本地" else "联网 · 录音发到豆包", engine == VoiceEngine.DOUBAO) {
-            prefs.edit().putBoolean(VoiceEngine.KEY_TOLD, true).apply()
-            chooseAsr(VoiceEngine.DOUBAO)
-            s.refresh()
-        }
-        models.forEach { m ->
-            radio(modelTitle(m), modelSubtitle(m), VoiceEngine.isLocal(engine) && m == model) {
-                chooseAsr(m.name)
-                s.refresh()
-            }
-        }
-        // 本地模型（快）还没下：点这一行 = 选它并开始下；点「下载」= 只下（还用豆包，没网时退回它）
-        val spec = runCatching { ModelStore.spec(this@MainActivity) }.getOrNull()
-        if (spec != null && models.none { it.name == spec.name }) {
-            val busy = ModelStore.downloading
-            val err = ModelStore.error
-            radio(
-                "本地识别 · 快",
-                when {
-                    busy -> ModelStore.progressText(this@MainActivity)
-                    err != null -> "没下成：$err"
-                    else -> "没下载 · ${ModelStore.sizeText(this@MainActivity)}"
-                },
-                engine == spec.name,
-                action = if (busy) "取消" else if (err != null) "重试" else "下载",
-                onAction = {
-                    if (ModelStore.downloading) ModelStore.cancel(this@MainActivity) else startModelDownload()
-                    s.refresh()
-                },
-                progress = if (busy) ModelStore.percent(this@MainActivity) / 100f else null,
-            ) {
-                chooseAsr(spec.name)
-                startModelDownload()
-                s.refresh()
-            }
-        }
-        radio("系统引擎（联网，无标点）", "手机自带，一句一句出字", engine == VoiceEngine.SYSTEM) {
-            chooseAsr(VoiceEngine.SYSTEM)
-            s.refresh()
-        }
-        toggle("边说边打字", "说一段打一段，关掉就整句发", prefs.getBoolean(KEY_LIVE_TYPING, true)) { on ->
-            prefs.edit().putBoolean(KEY_LIVE_TYPING, on).apply()
-            applyVoiceSettings()
-        }
-
-        divider()
-        val pcs = Computers.load(this@MainActivity).list.size
-        row("切换电脑", if (pcs == 0) "还没有电脑" else (savedName() ?: "没在用") + " · 共 $pcs 台") {
-            s.dismiss()
-            showComputers()
-        }
-        if (lanBound() && BackgroundGuide.worthOpening(this@MainActivity)) {
-            row("后台保持局域网", "息屏也不断开") {
-                s.dismiss()
-                openBatterySettings()
-            }
-        }
-        row("使用教程", "怎么连电脑、怎么用") {
-            s.dismiss()
-            setup.showTutorial()
-        }
-        row("手势说明", "触控板怎么点、滚、拖") {
-            s.dismiss()
-            showGestureGuide()
-        }
-        // 点了马上查一次：有新版本就关掉菜单弹更新面板，没有就只改这行的小字
-        row("检查更新", updater.menuLine(), trailing = null) { updater.menuTapped() }
-        toggle("自动检查更新", "打开 App 时查一下", updater.autoCheck) { on -> updater.autoCheck = on }
-        row("关于", aboutLine(), trailing = null) {
-            aboutOpen = !aboutOpen
-            s.refresh()
-        }
-        if (aboutOpen) {
-            aboutDetails().forEach { line ->
-                view(overlays.text(line, 13f, 650, palette.sub).apply {
-                    setLineSpacing(dp(2).toFloat(), 1f)
-                    setPadding(dp(24), dp(2), dp(24), dp(6))
-                })
-            }
-            row("开源许可", "开源软件、语音模型和字体") {
-                s.dismiss()
-                showLicenses()
-            }
-        }
-        row("调试", if (debugOpen) "给开发看的" else "测延迟、电脑后台内存", trailing = null) {
-            debugOpen = !debugOpen
-            s.refresh()
-        }
-        if (debugOpen) {
-            row("测延迟", latencyText ?: "连发 100 次看来回多久", trailing = null) { latencyTest() }
-            row("电脑后台内存", memText ?: "看看占了多少", trailing = null) { askMemory() }
-        }
-        if (status.phase != Phase.OFF) {
-            divider()
-            row("断开连接", "下次打开 App 再连", trailing = null) {
-                s.dismiss()
-                disconnect()
-            }
-        }
-    }
-
-    private fun modelTitle(m: LocalAsr.Model) = when {
-        "480" in m.name -> "本地识别 · 快"
-        "960" in m.name -> "本地识别 · 更准"
-        else -> "本地识别 · ${m.name}"
-    }
-
-    private fun modelSubtitle(m: LocalAsr.Model) = when {
-        "480" in m.name -> "不用联网，带标点，出字快"
-        "960" in m.name -> "出字慢一点，错字少一点"
-        else -> "不用联网"
-    }
-
-    private fun aboutLine(): String {
-        val pc = link?.pcApp
-        return "App ${BuildConfig.VERSION_NAME}" + if (pc != null) " · 电脑端 $pc" else ""
-    }
-
-    private fun aboutDetails(): List<String> {
-        val lines = mutableListOf("手机 App：${BuildConfig.VERSION_NAME}")
-        val host = link?.pcHost
-        val app = link?.pcApp
-        lines += when {
-            host != null || app != null -> "电脑：${host ?: pcName() ?: "未知"} · 蒜鸟 ${app ?: "未知版本"}"
-            else -> "电脑：${pcName() ?: "还没连过"}"
-        }
-        if (app != null && older(app, MIN_PC_VERSION)) lines += "电脑端较旧，更新到 $MIN_PC_VERSION 才能暂停按键、确认同步"
-        return lines
-    }
-
-    private fun latencyTest() {
-        val l = link
-        if (l == null || !connected) {
-            latencyText = "未连接电脑，测不了"
-            menuSheet?.refresh()
-            return
-        }
-        latencyText = "正在测…（大约 3 秒）"
-        menuSheet?.refresh()
-        l.latencyBurst(100)
-        main.postDelayed({
-            latencyText = l.rttSummary(100) ?: "没测到，可能断开了"
-            menuSheet?.refresh()
-        }, 100 * 20 + 1500L)
-    }
-
-    private fun askMemory() {
-        memText = if (link?.send(JSONObject().put("t", "mem")) == true) "正在问…" else "未连接电脑"
-        menuSheet?.refresh()
-    }
-
-    private fun showGestureGuide() {
-        setup.showGestureGuide { prefs.edit().putBoolean(KEY_GUIDE_SEEN, true).apply() }
-    }
-
-    /** 开源软件、语音模型和字体的许可（licenses.txt 最后接 Nunito 字体自带的 OFL 全文） */
-    private fun showLicenses() {
-        val text = listOf("licenses.txt", "fonts/Nunito-OFL.txt").joinToString("\n\n") { name ->
-            runCatching { assets.open(name).bufferedReader().use { it.readText().trim() } }.getOrDefault("")
-        }
-        overlays.sheet {
-            header("开源许可")
-            view(overlays.text(text, 12f, 600, palette.sub).apply {
-                setLineSpacing(dp(2).toFloat(), 1f)
-                setPadding(dp(24), dp(4), dp(24), dp(16))
-            })
-        }
-    }
-
-    /** 第一次见到触控板时说明一次手势 */
-    private fun maybeShowGestureGuide() {
-        if (prefs.getBoolean(KEY_GUIDE_SEEN, false)) return
-        if ((0 until grid.childCount).none { grid.getChildAt(it) is TouchpadView }) return
-        main.postDelayed({
-            if (!prefs.getBoolean(KEY_GUIDE_SEEN, false) && resumed && !overlays.isOpen && editor == null &&
-                (0 until grid.childCount).any { grid.getChildAt(it) is TouchpadView }
-            ) showGestureGuide()
-        }, 900)
     }
 
     // ───────── 检查更新（Updater.kt 的 Host） ─────────
@@ -1916,7 +1592,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     // ───────── 在手机上暂停 / 恢复按键 ─────────
 
-    private fun requestEnabled(enabled: Boolean) {
+    internal fun requestEnabled(enabled: Boolean) {
         val l = link
         val what = if (enabled) "恢复" else "暂停"
         if (l == null || !connected) {
@@ -1946,7 +1622,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     // ───────── 在手机上调整布局 ─────────
 
-    private val editListener = object : LayoutEditor.Listener {
+    internal val editListener = object : LayoutEditor.Listener {
         override fun onEditChanged(changed: Boolean) {
             editChanged = changed
             showBase(animate = true)
@@ -1961,215 +1637,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         }
     }
 
-    /**
-     * 系统返回手势的排除区。设在根布局上（模块离屏幕边还有十几 dp，设在模块自己身上盖不到屏幕边），
-     * 靠边的一直延伸到屏幕边。系统每条边最多让出 200dp：
-     * - 平时：每个触控板护 200dp 高的一段，跟着最近一次按下的位置走（手常放在哪就护哪；还没按过时护最下面）
-     * - 调整布局：选中的模块中间那一段（LayoutEditor.guardRect），没选中时整个网格
-     */
-    private fun updateGestureGuard() {
-        if (Build.VERSION.SDK_INT < 29 || !::grid.isInitialized || root.width == 0) return
-        val gridAt = IntArray(2)
-        val rootAt = IntArray(2)
-        grid.getLocationInWindow(gridAt)
-        root.getLocationInWindow(rootAt)
-        val ox = gridAt[0] - rootAt[0]
-        val oy = gridAt[1] - rootAt[1]
-        val rects = mutableListOf<Rect>()
-        val ed = editor
-        if (ed != null) {
-            rects += (ed.guardRect() ?: Rect(0, 0, grid.width, grid.height)).apply { offset(ox, oy) }
-        } else {
-            for (i in 0 until grid.childCount) {
-                val pad = grid.getChildAt(i) as? TouchpadView ?: continue
-                val band = minOf(pad.height, dp(200))
-                val center = if (pad.lastDownY >= 0) pad.lastDownY.toInt() else pad.height - band / 2
-                val top = (center - band / 2).coerceIn(0, maxOf(0, pad.height - band))
-                rects += Rect(pad.left + ox, pad.top + top + oy, pad.right + ox, pad.top + top + band + oy)
-            }
-        }
-        val edge = dp(48)
-        rects.forEach { r ->
-            if (r.left < edge) r.left = 0
-            if (r.right > root.width - edge) r.right = root.width
-        }
-        if (rects == guardRects) return // 没变就不打扰系统（横幅动画、拖动时每帧都会排版）
-        guardRects = rects
-        root.systemGestureExclusionRects = rects
-    }
-
-    private var guardRects: List<Rect> = emptyList()
-
-    private fun editHint() = when {
-        saving -> "正在保存…"
-        editChanged -> "调好了点「完成」"
-        editor?.selectedId() != null -> "拖边角改大小"
-        else -> "点一下选中模块"
-    }
-
-    /** 进入调整：当前页的每个模块显示虚线边框，按键、触控板、语音都暂停（触摸被网格拦下，不会发给电脑） */
-    private fun startEditing() {
-        if (editor != null) return
-        val layout = config.optJSONObject("layout") ?: return
-        editPageId = layout.optJSONArray("pages")?.optJSONObject(pageIndex)?.optString("id") ?: return
-        // 正在说的话先收尾，按着的键松开，输入框收起键盘
-        stopAllVoice()
-        releaseKeys()
-        currentFocus?.let { focused ->
-            getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(focused.windowToken, 0)
-            focused.clearFocus()
-        }
-        val ed = LayoutEditor(grid, layout.optDouble("snap", 0.25), layout.optDouble("minSize", 0.5), editListener)
-        editor = ed
-        editChanged = false
-        saving = false
-        grid.editor = ed
-        ed.start()
-        showEditBar(true)
-        updateGestureGuard()
-        Ui.buzz(root, Ui.Buzz.TAP)
-    }
-
-    /** 完成：没改就直接退出；改了就发给电脑，等它说存好了再退出；没连上就先存在手机上 */
-    private fun saveEditing() {
-        val ed = editor ?: return
-        if (saving) return
-        if (!ed.changed()) {
-            endEditing()
-            return
-        }
-        val modules = JSONArray()
-        ed.result().forEach { (id, c) ->
-            modules.put(JSONObject().put("id", id).put("x", c.x).put("y", c.y).put("w", c.w).put("h", c.h))
-        }
-        val msg = JSONObject().put("t", "layout").put("page", editPageId).put("modules", modules)
-        if (!connected || link?.send(msg) != true) {
-            pendingLayout = msg
-            pendingLayoutPc = Computers.load(this).current
-            prefs.edit().putString(KEY_PENDING_LAYOUT, msg.toString()).putString(KEY_PENDING_LAYOUT_PC, pendingLayoutPc).apply()
-            endEditing()
-            say("先存在手机上了，连上电脑后自动保存")
-            Ui.buzz(root, Ui.Buzz.CONFIRM)
-            return
-        }
-        saving = true
-        updateEditBar()
-        showBase(animate = true)
-        main.postDelayed(saveTimeout, 5000)
-    }
-
-    /** 连上了：把离线时调好的布局发给电脑 */
-    private fun sendPendingLayout() {
-        val msg = pendingLayoutHere() ?: return
-        if (layoutInFlight) return
-        if (link?.send(msg) == true) {
-            layoutInFlight = true
-            main.removeCallbacks(pendingLayoutTimeout)
-            main.postDelayed(pendingLayoutTimeout, 6000)
-        }
-    }
-
-    /** 电脑回话：存好了就退出调整（新配置已经先推过来了）；没存上就留在调整里，说明原因 */
-    private fun onLayoutSaved(msg: JSONObject) {
-        val ok = msg.optBoolean("ok")
-        val error = msg.optString("error").ifEmpty { "电脑没有收下" }
-        if (layoutInFlight && !saving) {
-            layoutInFlight = false
-            main.removeCallbacks(pendingLayoutTimeout)
-            pendingLayout = null
-            pendingLayoutPc = null
-            prefs.edit().remove(KEY_PENDING_LAYOUT).remove(KEY_PENDING_LAYOUT_PC).apply()
-            if (ok) {
-                flash("手机上调的布局已保存到电脑", 2200)
-            } else {
-                applyConfig(force = true)
-                say("电脑没收下刚才在手机上调的布局：$error，已换回电脑上的布局")
-            }
-            return
-        }
-        if (!saving) return
-        saving = false
-        main.removeCallbacks(saveTimeout)
-        if (ok) {
-            endEditing()
-            flash("布局已保存到电脑", 2000)
-            Ui.buzz(root, Ui.Buzz.CONFIRM)
-        } else {
-            updateEditBar()
-            showBase(animate = true)
-            say("没保存：$error")
-        }
-    }
-
-    private fun cancelEditing() {
-        val ed = editor ?: return
-        ed.revert()
-        endEditing()
-    }
-
-    private fun confirmDiscardEditing() {
-        overlays.dialog(
-            "放弃这次调整？",
-            "刚才的移动和改大小都会还原。",
-            listOf(Btn("继续调整"), Btn("放弃", Style.DANGER) { cancelEditing() }),
-        )
-    }
-
-    private fun endEditing() {
-        val ed = editor ?: return
-        main.removeCallbacks(saveTimeout)
-        ed.stop()
-        editor = null
-        saving = false
-        showEditBar(false)
-        // 调整期间电脑推来的新配置（包括刚存好的这份）现在用上并回执；模块已经在位置上了，不播入场动画
-        pendingConfig?.let {
-            config = it
-            link?.ackConfig(it)
-        }
-        pendingConfig = null
-        applyConfig(force = true, animate = false)
-        updateBanner()
-        updateGestureGuard()
-    }
-
-    private fun toggleSnap() {
-        val ed = editor ?: return
-        ed.snap = !ed.snap
-        updateEditBar()
-        Ui.buzz(snapSwitch, Ui.Buzz.TAP)
-        flash(if (ed.snap) "对齐到 1/4 格" else "自由：随意调大小和位置", 2000)
-    }
-
-    /** 顶栏在「平时」和「调整布局」之间切换：新出现的按钮从下面淡入 */
-    private fun showEditBar(on: Boolean) {
-        val appear = if (on) listOf(cancelButton, snapSwitch, doneButton) else listOf(brand, pcButton, menuButton)
-        val vanish = if (on) listOf(brand, pcButton, menuButton, profileTag) else listOf(cancelButton, snapSwitch, doneButton)
-        vanish.forEach { it.visibility = View.GONE }
-        appear.forEach { v ->
-            v.visibility = View.VISIBLE
-            v.alpha = 0f
-            v.translationY = dp(6).toFloat()
-            v.animate().alpha(1f).translationY(0f).setStartDelay(0).setDuration(320).setInterpolator(Ui.SOFT_SPRING).start()
-        }
-        if (!on) updateProfile(config.optJSONObject("profile"))
-        tabs.animate().alpha(if (on) 0.35f else 1f).setStartDelay(0).setDuration(200).start()
-        updateEditBar()
-        detailPinned = false
-        main.removeCallbacks(clearDetail)
-        showBase(animate = true)
-    }
-
-    private fun updateEditBar() {
-        val snapOn = editor?.snap != false
-        snapSwitch.set(snapOn)
-        cancelButton.setTextColor(palette.fg)
-        cancelButton.background = Ui.round(palette.tile, dp(15).toFloat(), Ui.hairline(this).toInt() + 1, palette.line)
-        doneButton.setTextColor(palette.tile)
-        doneButton.background = Ui.round(palette.fg, dp(15).toFloat())
-        doneButton.text = if (saving) "保存中…" else "完成"
-        doneButton.alpha = if (saving) 0.55f else 1f
-    }
+    internal var guardRects: List<Rect> = emptyList()
 
     @Deprecated("返回：先关浮层；调整布局时问要不要放弃；平时只退到后台，不关掉")
     @Suppress("DEPRECATION")
@@ -2220,7 +1688,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 开始下本地模型（菜单、提示里的「下载」） */
-    private fun startModelDownload() {
+    internal fun startModelDownload() {
         if (ModelStore.installed(this) || ModelStore.downloading) return
         ModelStore.start(this)
         say("开始下载本地模型（${ModelStore.sizeText(this)}），下好会告诉你" + if (ModelStore.metered(this)) "；正在用流量" else "")
@@ -2261,7 +1729,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
      * 语音按钮用哪个本地模型：选了本地的就是那个（没有就换个装着的，都没有是 null = 还没下好）；
      * 选了豆包时是退回用的（480ms 的优先：出字快）；选了系统引擎是 null
      */
-    private fun chosenModel(): LocalAsr.Model? {
+    internal fun chosenModel(): LocalAsr.Model? {
         val chosen = VoiceEngine.get(this)
         if (chosen == VoiceEngine.SYSTEM) return null
         val models = LocalAsr.models(this)
@@ -2271,7 +1739,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     /** 选了「豆包识别 · 最准」 */
     private fun cloudChosen() = VoiceEngine.get(this) == VoiceEngine.DOUBAO
 
-    private fun chooseAsr(name: String) {
+    internal fun chooseAsr(name: String) {
         VoiceEngine.set(this, name)
         applyVoiceSettings()
     }
@@ -2282,7 +1750,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 把识别设置交给语音按钮；用本地模型就提前在后台加载好 */
-    private fun applyVoiceSettings() {
+    internal fun applyVoiceSettings() {
         val buttons = reusable.values.filterIsInstance<VoiceButton>()
         if (buttons.isEmpty()) return
         val engine = VoiceEngine.get(this)
@@ -2298,15 +1766,24 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
             it.unavailable = if (missing) ({ explainModelMissing() }) else null
             it.onCloudPress = { tellDoubaoOnce() }
         }
-        // 选了豆包也把本地模型加载好：没网、连不上时马上退回本地
-        if (model != null) LocalAsr.preload(model) else LocalAsr.unload()
+        // 选了本地模式才常驻预加载；豆包模式下正常联网时不预加载 ~200 MB 本地模型（退回时按需加载，空置自动释放）
+        when {
+            model == null -> LocalAsr.unload()
+            !cloud -> LocalAsr.preload(model)
+            !DoubaoAsr.networkUp(this) -> LocalAsr.preload(model)
+            else -> LocalAsr.releaseLater(LocalAsr.DOUBAO_IDLE_RELEASE_MS)
+        }
         // 每台手机选了豆包后自动注册一个设备号、存在本机（只注册一次）
         if (cloud) DoubaoAsr.ensureRegistered(this)
     }
 
-    private fun anyVoiceBusy() = reusable.values.any { (it as? VoiceButton)?.isBusy() == true }
+    internal fun anyVoiceBusy() = reusable.values.any { (it as? VoiceButton)?.isBusy() == true }
 
-    private fun stopAllVoice() {
+    private fun lockVoicePrefixes() {
+        reusable.values.forEach { (it as? VoiceButton)?.lockSentPrefix() }
+    }
+
+    internal fun stopAllVoice() {
         reusable.values.forEach { (it as? VoiceButton)?.stopListening() }
     }
 
@@ -2339,11 +1816,19 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
 
     /**
      * 边说边打：先退格 delete 个字，再逐字打 insert（不走剪贴板，一小段一小段地打）。
+     * 电脑端支持 textDel 时通过单条 text 消息的 del 字段原子退格，旧版电脑端回退逐条发 backspace。
      * 中间的几段不回车；最后一段（last）回不回车按电脑端「发送后回车」的设置。返回 false = 没发出去（没连上、刚断）
      */
     private fun typeLive(delete: Int, insert: String, last: Boolean): Boolean {
         val l = link ?: return false
         if (!l.connected) return false
+        if (delete > 0 && l.supportsTextDel) {
+            val msg = JSONObject().put("t", "text").put("del", delete).put("s", insert).put("mode", "type")
+            if (!last) msg.put("enter", false)
+            if (!l.send(msg)) return false
+            if (last) Ui.buzz(root, Ui.Buzz.CONFIRM)
+            return true
+        }
         repeat(delete) { if (!l.send(JSONObject().put("t", "key").put("k", "backspace"))) return false }
         if (insert.isEmpty() && !last) return true
         val msg = JSONObject().put("t", "text").put("s", insert).put("mode", "type")
@@ -2356,12 +1841,12 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     // ───────── 提示 ─────────
 
     /** 提示：顶栏放得下就在顶栏闪 4 秒；放不下就换成顶栏下面的卡片（不截断，也不两处同时说） */
-    private fun say(text: String) {
+    internal fun say(text: String) {
         if (editor == null && readout.fits(text)) flash(text, 4000) else overlays.notice(text)
     }
 
     /** 顶栏右边临时换成 text，ms 毫秒后回到连接状态；太长就改用卡片 */
-    private fun flash(text: String, ms: Long) {
+    internal fun flash(text: String, ms: Long) {
         if (!readout.fits(text)) {
             overlays.notice(text, ms = maxOf(ms, 2600))
             return
@@ -2392,7 +1877,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     }
 
     /** 当前页上的按键：停掉连发、松开直通按着的键 */
-    private fun releaseKeys() {
+    internal fun releaseKeys() {
         for (i in 0 until grid.childCount) (grid.getChildAt(i) as? KeyButton)?.cancelPress()
     }
 
@@ -2509,7 +1994,19 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
                 memText = "工作集 %.1f MB · 私有 %.1f MB".format(msg.optDouble("ws") / 1_048_576, msg.optDouble("private") / 1_048_576)
                 menuSheet?.refresh()
             }
+            "blocked" -> {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastBlockedAt > 4000) {
+                    lastBlockedAt = now
+                    say("电脑当前窗口需要管理员权限或处于锁屏，输入被系统拦截")
+                }
+            }
         }
+    }
+
+    override fun onUnsentText(text: String) {
+        if (reusable.values.filterIsInstance<VoiceButton>().any { it.absorbUnsentText(text) }) return
+        stash(text)
     }
 
     /** 电脑推来配置：套用完回执；调整布局时先存着，调完再套用、回执 */
@@ -2533,7 +2030,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         main.postDelayed({ say("电脑端版本较旧（$version），更新到 $MIN_PC_VERSION 以后才能在手机上暂停按键") }, 2500)
     }
 
-    private fun older(version: String, than: String): Boolean {
+    internal fun older(version: String, than: String): Boolean {
         val a = version.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
         val b = than.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
         for (i in 0 until maxOf(a.size, b.size)) {
@@ -2547,18 +2044,22 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
     // ───────── 触控板回调 ─────────
 
     override fun move(dx: Double, dy: Double, t: Double) {
+        lockVoicePrefixes()
         link?.move(dx, dy, t)
     }
 
     override fun scroll(dx: Int, dy: Int) {
+        lockVoicePrefixes()
         link?.scroll(dx, dy)
     }
 
     override fun click(button: String) {
+        lockVoicePrefixes()
         link?.sendInOrder(JSONObject().put("t", "mouse").put("b", button).put("a", "click"))
     }
 
     override fun press(button: String, down: Boolean) {
+        lockVoicePrefixes()
         link?.sendInOrder(JSONObject().put("t", "mouse").put("b", button).put("a", if (down) "down" else "up"))
     }
 
@@ -2573,113 +2074,19 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         flash("未连接电脑 · 触控板没有发送", 2000)
     }
 
-    // ───────── 小部件 ─────────
 
-    /** 横幅左边的状态点：没连上是空心圈（正在连时一闪一闪），暂停是两道竖线 */
-    private inner class StatusDot(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private var kind = DOT_OFFLINE
-        private var busy = false
-
-        fun set(kind: Int, busy: Boolean) {
-            this.kind = kind
-            this.busy = busy
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val s = width.toFloat()
-            val c = s / 2
-            val pulse = if (busy) 0.45f + 0.55f * (0.5f + 0.5f * sin(SystemClock.uptimeMillis() / 160f)) else 1f
-            if (kind == DOT_PAUSED) {
-                paint.style = Paint.Style.FILL
-                paint.color = palette.fg
-                val bw = s * 0.22f
-                canvas.drawRoundRect(c - bw * 1.6f, s * 0.12f, c - bw * 0.6f, s * 0.88f, bw / 2, bw / 2, paint)
-                canvas.drawRoundRect(c + bw * 0.6f, s * 0.12f, c + bw * 1.6f, s * 0.88f, bw / 2, bw / 2, paint)
-            } else {
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = s * 0.17f
-                paint.color = palette.fg
-                paint.alpha = (pulse * 255).toInt()
-                canvas.drawCircle(c, c, c - paint.strokeWidth, paint)
-            }
-            if (busy) postInvalidateOnAnimation()
-        }
-    }
-
-    /** 调整布局时的「对齐 | 自由」：两段式开关，当前的那段是黑底白字，一眼看得出 */
-    private inner class SnapSwitch(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = Ui.font(context, 850)
-            textSize = Ui.sp(context, 13f)
-            textAlign = Paint.Align.CENTER
-        }
-        private var t = 0f
-        private var anim: ValueAnimator? = null
-        private var on = true
-
-        init {
-            isClickable = true
-            contentDescription = "对齐开关"
-        }
-
-        fun set(snap: Boolean) {
-            if (snap == on && t == (if (snap) 0f else 1f)) return
-            on = snap
-            contentDescription = if (snap) "现在对齐到格子，点一下改成自由" else "现在自由摆放，点一下改成对齐"
-            anim?.cancel()
-            anim = ValueAnimator.ofFloat(t, if (snap) 0f else 1f).apply {
-                duration = 220
-                interpolator = Ui.EASE
-                addUpdateListener {
-                    t = it.animatedValue as Float
-                    invalidate()
-                }
-                start()
-            }
-        }
-
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            setMeasuredDimension(dp(104), dp(30))
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val w = width.toFloat()
-            val h = height.toFloat()
-            paint.color = palette.tile
-            canvas.drawRoundRect(0f, 0f, w, h, h / 2, h / 2, paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = Ui.hairline(context) + 1
-            paint.color = palette.line
-            canvas.drawRoundRect(paint.strokeWidth / 2, paint.strokeWidth / 2, w - paint.strokeWidth / 2, h - paint.strokeWidth / 2, h / 2, h / 2, paint)
-            paint.style = Paint.Style.FILL
-            val half = w / 2
-            val inset = dp(3).toFloat()
-            val left = inset + (half - inset) * t
-            paint.color = palette.fg
-            canvas.drawRoundRect(left, inset, left + half - inset, h - inset, (h - 2 * inset) / 2, (h - 2 * inset) / 2, paint)
-            val base = h / 2 - (text.ascent() + text.descent()) / 2
-            text.color = Ui.blend(palette.tile, palette.fg, t)
-            canvas.drawText("对齐", half / 2 + inset / 2, base, text)
-            text.color = Ui.blend(palette.fg, palette.tile, t)
-            canvas.drawText("自由", half + half / 2 - inset / 2, base, text)
-        }
-    }
-
-    companion object {
+    internal companion object {
         private const val KEY_PAGE = "page_index"
         /** 说过有豆包识别了（老用户更新后说一次；新装的不用说，引导里有）。没有这个键 = 还没做过 migrateVoiceEngine */
         private const val KEY_DOUBAO_INTRO = "doubao_intro_shown"
-        private const val KEY_LIVE_TYPING = "live_typing"
+        internal const val KEY_LIVE_TYPING = "live_typing"
         /** 没发出去的语音文字 */
-        private const val KEY_PENDING_TEXT = "pending_text"
+        internal const val KEY_PENDING_TEXT = "pending_text"
         /** 没连上时调好、还没存到电脑上的布局 */
-        private const val KEY_PENDING_LAYOUT = "pending_layout"
-        private const val KEY_PENDING_LAYOUT_PC = "pending_layout_pc"
+        internal const val KEY_PENDING_LAYOUT = "pending_layout"
+        internal const val KEY_PENDING_LAYOUT_PC = "pending_layout_pc"
         /** 选电脑时记下的电脑名 */
-        private const val KEY_GUIDE_SEEN = "gesture_guide_seen"
+        internal const val KEY_GUIDE_SEEN = "gesture_guide_seen"
         private const val KEY_BT_ASKED = "bt_permission_asked"
         private const val KEY_MIC_ASKED = "mic_permission_asked"
         /** 问过要不要把省电策略改成「无限制」（只主动问一次，菜单里一直能改） */
@@ -2688,8 +2095,8 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         private const val KEY_SLOW_HINT_AT = "slow_hint_at"
         /** 已经提示过「电脑端版本较旧」的那个版本 */
         private const val KEY_WARNED_PC_VERSION = "warned_pc_version"
-        private const val DOT_OFFLINE = 0
-        private const val DOT_PAUSED = 1
+        internal const val DOT_OFFLINE = 0
+        internal const val DOT_PAUSED = 1
         private const val REQ_BLUETOOTH = 1
         private const val REQ_MIC = 2
         private const val REQ_NOTIFY = 3
@@ -2710,7 +2117,7 @@ class MainActivity : Activity(), LinkService.Listener, TouchpadView.Sink, Setup.
         /** 手离开屏幕这么久以后，才自己弹更新面板 */
         private const val UPDATE_QUIET_MS = 2500L
         /** 这个版本起电脑端认识手机上暂停（setEnabled）和配置回执（configAck） */
-        private const val MIN_PC_VERSION = "0.6.0"
+        internal const val MIN_PC_VERSION = "0.6.0"
 
         /** 还没连过电脑时先用这个：上面语音框，下面触控板。连上后以电脑下发的为准。 */
         private const val DEFAULT_CONFIG = """{"layout":{"columns":4,"rows":8,"pages":[{"id":"main","name":"主页","modules":[

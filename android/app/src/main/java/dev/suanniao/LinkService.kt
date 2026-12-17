@@ -39,9 +39,13 @@ import java.io.Closeable
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.NetworkInterface
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
@@ -93,6 +97,8 @@ class LinkService : Service() {
         fun onEnableResult(ok: Boolean, enabled: Boolean)
         /** 扫码绑定的结果；也用来提示电脑上解除了绑定 */
         fun onPairResult(ok: Boolean, message: String) {}
+        /** 断线窗口期没来得及送到电脑的语音文字，退回界面暂存 */
+        fun onUnsentText(text: String) {}
     }
 
     inner class LocalBinder : Binder() {
@@ -127,9 +133,18 @@ class LinkService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(PREFS, MODE_PRIVATE) }
     private val outbox = LinkedBlockingQueue<Any>()
-    /** 一条连接（蓝牙或局域网）：读写都用它的流 */
-    private class Conn(val lan: Boolean, val socket: Closeable, val input: InputStream, val output: OutputStream) {
+    @Volatile private var destroyed = false
+    private class InFlightText(val conn: Conn, val ts: Long, val del: Int, val text: String)
+    private val inFlightTexts = ConcurrentHashMap<Long, InFlightText>()
+    private val nextTextId = AtomicLong(1)
+
+    internal class Queued(val line: String, val textId: Long? = null, val text: String? = null, val del: Int = 0, var seq: Long = 0L)
+
+    /** 一条连接（蓝牙或局域网）：读写都用它的流，各有一条异步写线程防止在主线程阻塞 */
+    internal class Conn(val lan: Boolean, val socket: Closeable, val input: InputStream, val output: OutputStream) {
         @Volatile var closed = false
+        /** 主动断开（用户点了「断开」、切换电脑、解绑）：退出写线程时不把文本退回暂存 */
+        @Volatile var intentionalClose = false
         /** 发了心跳还没收到任何回音的起点（0 = 收到过了）：局域网太久没回音就当断了 */
         @Volatile var awaitSince = 0L
         /** 电脑 hello 里的编号（旧版电脑端没有）；局域网连上时先填绑定的编号 */
@@ -140,16 +155,48 @@ class LinkService : Service() {
         @Volatile var busy = false
         /** 电脑 hello 里说能收文件（旧版电脑端没有） */
         @Volatile var files = false
-        /**
-         * 局域网连接的发送队列：Android 不让主线程碰网络（蓝牙不管），而心跳、配置回执这些是在主线程发的，
-         * 所以局域网的消息都排进这里，由这条连接自己的写线程按顺序写出去
-         */
-        val queue: LinkedBlockingQueue<Any>? = if (lan) LinkedBlockingQueue() else null
+        /** 电脑 hello 里说支持 textAck（旧版电脑端没有） */
+        @Volatile var textAck = false
+        /** 电脑 hello 里说支持 text 消息原子退格 del（旧版电脑端没有） */
+        @Volatile var textDel = false
+        /** 异步发送队列（有界 512 条，蓝牙与局域网均走写线程，不阻塞主线程） */
+        val queue = LinkedBlockingQueue<Any>(512)
+        /** 队列满时 close() 为塞入 STOP 腾出的待发送项，由写线程退出时在 queueLock 下原子抢救 */
+        private val overflow = ArrayDeque<Queued>()
+        private val queueLock = Any()
+        private var nextSeq = 0L
+        private var stopEnqueued = false
 
-        fun close() {
+        fun enqueue(q: Queued): Boolean = synchronized(queueLock) {
+            if (closed) return false
+            q.seq = nextSeq++
+            queue.offer(q)
+        }
+
+        fun close(intentional: Boolean = false) {
+            if (intentional) intentionalClose = true
             closed = true
-            queue?.offer(STOP)
+            synchronized(queueLock) {
+                if (!stopEnqueued) {
+                    stopEnqueued = true
+                    while (!queue.offer(STOP)) {
+                        val dropped = queue.poll()
+                        if (dropped is Queued) overflow.addLast(dropped)
+                    }
+                }
+            }
             runCatching { socket.close() }
+        }
+
+        fun drainUnsent(): List<Queued> = synchronized(queueLock) {
+            val out = ArrayList<Queued>(overflow.size + queue.size)
+            while (overflow.isNotEmpty()) out.add(overflow.removeFirst())
+            val remaining = ArrayList<Any>()
+            queue.drainTo(remaining)
+            for (item in remaining) {
+                if (item is Queued) out.add(item)
+            }
+            out
         }
 
         companion object {
@@ -325,7 +372,7 @@ class LinkService : Service() {
     }
 
     private val rtts = ArrayDeque<Long>()
-    private var pingId = 0
+    private val pingId = AtomicInteger(0)
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -358,9 +405,13 @@ class LinkService : Service() {
     fun wake() {
         lanConn?.let { c ->
             val due = SystemClock.elapsedRealtime() - (LAN_DEAD_MS - LAN_WAKE_CHECK_MS)
-            c.awaitSince = if (c.awaitSince == 0L) due else minOf(c.awaitSince, due)
-            sendPing(c)
+            if (sendPing(c)) {
+                c.awaitSince = if (c.awaitSince == 0L) due else minOf(c.awaitSince, due)
+            }
         }
+        backoff = 1000L
+        quiet = false
+        kicks.offer(Unit)
         lanBackoff = 1000L
         lanQuiet = false
         lanKicks.offer(Unit)
@@ -402,6 +453,19 @@ class LinkService : Service() {
                     }
                 }
                 btConn?.let { sendPing(it) }
+            }
+            // 清理超过 8 秒未收到 textAck 的记录：按 id 升序合并，如果彻底断线且非主动断开则退回暂存
+            val cutoff = now - 8000L
+            val stale = inFlightTexts.entries.filter { it.value.ts < cutoff }.sortedBy { it.key }
+            val staleEdits = ArrayList<Pair<Int, String>>()
+            for (e in stale) {
+                if (inFlightTexts.remove(e.key, e.value) && !e.value.conn.intentionalClose && !connected && !stoppedByUser && !destroyed) {
+                    staleEdits += e.value.del to e.value.text
+                }
+            }
+            if (staleEdits.isNotEmpty()) {
+                val combined = mergeRescuedText(staleEdits)
+                if (combined.isNotEmpty()) deliverUnsentText(combined)
             }
             main.postDelayed(this, 1000)
         }
@@ -486,9 +550,13 @@ class LinkService : Service() {
             }
             if (lan != null) holdWifi(false)
             val release = JSONObject().put("t", "release").toString()
-            listOfNotNull(bt, lan).forEach { write(it, release) }
+            listOfNotNull(bt, lan).forEach {
+                it.intentionalClose = true
+                inFlightTexts.entries.removeIf { e -> e.value.conn === it }
+                write(it, release)
+            }
             linkLost()
-            main.postDelayed({ bt?.close(); lan?.close() }, 120)
+            main.postDelayed({ bt?.close(intentional = true); lan?.close(intentional = true) }, 120)
         }
         if (pcChanged || bt != null || lan != null) {
             if (running) retryNow()
@@ -557,8 +625,9 @@ class LinkService : Service() {
         loopGen++
         kicks.offer(Unit)
         lanKicks.offer(Unit)
-        btConn?.close()
-        lanConn?.close()
+        inFlightTexts.clear()
+        btConn?.close(intentional = true)
+        lanConn?.close(intentional = true)
         holdWifi(false)
         setPhase(Phase.OFF, null)
         foreground = false
@@ -577,9 +646,14 @@ class LinkService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         running = false
         loopGen++
         kicks.offer(Unit)
+        outbox.clear()
+        outbox.offer(WRITER_STOP)
+        files.shutdown()
+        ClipSync.shutdown()
         main.removeCallbacks(heartbeat)
         main.removeCallbacks(enableTimeout)
         runCatching { unregisterReceiver(screenReceiver) }
@@ -588,18 +662,35 @@ class LinkService : Service() {
         runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(wifiCallback) }
         Computers.unlisten(computersChanged)
         lanKicks.offer(Unit)
-        btConn?.close()
-        lanConn?.close()
+        inFlightTexts.clear()
+        btConn?.close(intentional = true)
+        lanConn?.close(intentional = true)
         holdWifi(false)
         super.onDestroy()
     }
 
     // ───────── 发送 ─────────
 
-    /** 发一条消息：直接写进 socket，写进去了才返回 true。没连上、写失败都返回 false（写失败会断开重连） */
+    /** 当前活跃连接是否支持 text 消息自带原子退格 del（旧版电脑端不支持） */
+    val supportsTextDel: Boolean
+        get() = active()?.textDel == true
+
+    /** 发一条消息：排进写线程异步发送，蓝牙也不再阻塞主线程；语音 text 支持 textAck 兜底防丢 */
     fun send(msg: JSONObject): Boolean {
         lastInputAt = System.currentTimeMillis()
         val c = route(msg) ?: return false
+        if (c.lan && c.awaitSince != 0L && btConn == null && SystemClock.elapsedRealtime() - c.awaitSince > 2500L) {
+            wake()
+        }
+        val type = msg.optString("t")
+        if (type == "text") {
+            val s = msg.optString("s")
+            val del = msg.optInt("del", 0).coerceAtLeast(0)
+            if (s.isNotEmpty() || del > 0) {
+                val textId = if (c.textAck) nextTextId.getAndIncrement().also { msg.put("id", it) } else null
+                return write(c, msg.toString(), textId, s, del)
+            }
+        }
         return write(c, msg.toString())
     }
 
@@ -610,21 +701,77 @@ class LinkService : Service() {
         btConn?.let { write(it, line) }
     }
 
-    /** 每条连接一把写锁：界面线程的消息和写线程的移动、滚动不会交错；蓝牙写得慢时不耽误局域网 */
-    private fun write(c: Conn, line: String): Boolean {
-        val queue = c.queue ?: return writeNow(c, line)
-        if (c.closed) return false
-        queue.offer(line)
-        return true
+    /** 所有连接（蓝牙和局域网）都进写线程异步写，不阻塞主线程 */
+    private fun write(c: Conn, line: String, textId: Long? = null, text: String? = null, del: Int = 0): Boolean =
+        c.enqueue(Queued(line, textId, text, del))
+
+    /** 连接写线程：一条一条写出去，写失败或退出时把还没发出去的语音文字退回暂存 */
+    private fun connWriter(c: Conn) {
+        while (!c.closed) {
+            val item = c.queue.take()
+            if (item === Conn.STOP) {
+                rescueUnsent(c, null)
+                return
+            }
+            val q = item as Queued
+            if (c.closed) {
+                rescueUnsent(c, q)
+                return
+            }
+            if (q.textId != null) {
+                inFlightTexts[q.textId] = InFlightText(c, SystemClock.elapsedRealtime(), q.del, q.text.orEmpty())
+            }
+            if (!writeNow(c, q.line)) {
+                rescueUnsent(c, q)
+                return
+            }
+        }
+        rescueUnsent(c, null)
     }
 
-    /** 局域网连接的写线程：一条一条写出去，写不出去就关掉连接（读循环会发现并重连） */
-    private fun lanWriter(c: Conn) {
-        val queue = c.queue ?: return
-        while (!c.closed) {
-            val item = queue.take()
-            if (item === Conn.STOP || c.closed) return
-            if (!writeNow(c, item as String)) return
+    private fun rescueUnsent(c: Conn, failed: Queued?) {
+        val unsentQueued = ArrayList<Queued>()
+        failed?.let(unsentQueued::add)
+        unsentQueued.addAll(c.drainUnsent())
+        unsentQueued.sortBy { it.seq }
+        val queuedEdits = ArrayList<Pair<Int, String>>()
+        for (q in unsentQueued) {
+            q.textId?.let { inFlightTexts.remove(it) }
+            if (!q.text.isNullOrEmpty() || q.del > 0) {
+                queuedEdits += q.del to q.text.orEmpty()
+            }
+        }
+        // 只回收归属当前断开连接 c 的未确认 inFlightTexts（按 id 升序），避免双连接下断掉局域网时丢字或误动存活连接
+        val inFlightEdits = ArrayList<Pair<Int, String>>()
+        if (inFlightTexts.isNotEmpty()) {
+            val mine = inFlightTexts.entries.filter { it.value.conn === c }.sortedBy { it.key }
+            for (e in mine) {
+                if (inFlightTexts.remove(e.key, e.value) && (e.value.text.isNotEmpty() || e.value.del > 0)) {
+                    inFlightEdits += e.value.del to e.value.text
+                }
+            }
+        }
+        if (c.intentionalClose || stoppedByUser || destroyed) return
+        val combined = mergeRescuedText(inFlightEdits + queuedEdits)
+        if (combined.isNotEmpty()) {
+            deliverUnsentText(combined)
+        }
+    }
+
+    private fun deliverUnsentText(text: String) {
+        main.post {
+            val l = listener
+            if (l != null) {
+                l.onUnsentText(text)
+            } else {
+                val old = prefs.getString(MainActivity.KEY_PENDING_TEXT, "").orEmpty()
+                val joined = when {
+                    old.isEmpty() -> text
+                    old.last().code < 128 && old.last().isLetterOrDigit() && text.first().code < 128 && text.first().isLetterOrDigit() -> "$old $text"
+                    else -> old + text
+                }
+                prefs.edit().putString(MainActivity.KEY_PENDING_TEXT, joined).apply()
+            }
         }
     }
 
@@ -726,9 +873,10 @@ class LinkService : Service() {
         return values[values.size / 2]
     }
 
-    private fun sendPing(c: Conn) {
-        if (c.awaitSince == 0L) c.awaitSince = SystemClock.elapsedRealtime()
-        write(c, JSONObject().put("t", "ping").put("id", ++pingId).put("ts", SystemClock.elapsedRealtime()).toString())
+    private fun sendPing(c: Conn): Boolean {
+        val ok = write(c, JSONObject().put("t", "ping").put("id", pingId.incrementAndGet()).put("ts", SystemClock.elapsedRealtime()).toString())
+        if (ok && c.awaitSince == 0L) c.awaitSince = SystemClock.elapsedRealtime()
+        return ok
     }
 
     @Synchronized
@@ -788,7 +936,7 @@ class LinkService : Service() {
             }
             if (adapter == null || !adapter.isEnabled) {
                 setBt(Phase.BT_OFF)
-                nap(3000)
+                nap(if (screenOn) 3000 else SCREEN_OFF_BACKOFF_MIN_MS)
                 continue
             }
             var s: BluetoothSocket? = null
@@ -798,7 +946,7 @@ class LinkService : Service() {
             val bonded = runCatching { adapter.getRemoteDevice(target).bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(true)
             if (!bonded) {
                 setBt(Phase.WAITING)
-                nap(3000)
+                nap(if (screenOn) 3000 else SCREEN_OFF_BACKOFF_MIN_MS)
                 continue
             }
             try {
@@ -811,11 +959,14 @@ class LinkService : Service() {
                 if (!alive()) break
                 c = Conn(false, s, s.inputStream, s.outputStream)
                 c.btAddr = target
+                val btWriterConn = c
+                thread(name = "bt-writer", isDaemon = true) { connWriter(btWriterConn) }
                 // 先登记再核对：连的时候切到了别的电脑，这条不要了。applyTarget 是先改 address 再看 btConn，
                 // 两边总有一边看得到对方，不会漏掉一条连着旧电脑的连接
                 btConn = c
                 if (!target.equals(address, ignoreCase = true)) {
                     if (btConn === c) btConn = null
+                    c.close(intentional = true)
                     throw java.io.IOException("target changed")
                 }
                 backoff = 1000L
@@ -827,17 +978,23 @@ class LinkService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "connect: ${e.message ?: e.javaClass.simpleName}")
             } finally {
-                if (c != null && btConn === c) {
-                    btConn = null
-                    linkLost()
+                val conn = c
+                if (conn != null) {
+                    if (btConn === conn) {
+                        btConn = null
+                        linkLost()
+                    }
+                    conn.close()
+                } else {
+                    s?.let { runCatching { it.close() } }
                 }
-                s?.let { runCatching { it.close() } }
             }
             if (!alive()) break
             quiet = true
             setBt(Phase.WAITING)
-            nap(backoff)
-            backoff = minOf(backoff * 2, 10_000L)
+            val (waitMs, nextMs) = computeBackoff(backoff, screenOn)
+            nap(waitMs)
+            backoff = nextMs
         }
     }
 
@@ -857,7 +1014,7 @@ class LinkService : Service() {
             if (!onLocalNetwork()) {
                 if (lanPhase != LanPhase.WAITING) lanLog("没连 Wi-Fi，等着")
                 setLan(LanPhase.WAITING, binding.name)
-                nap(5000, lanKicks)
+                nap(if (screenOn) 5000 else SCREEN_OFF_BACKOFF_MIN_MS, lanKicks)
                 continue
             }
             val token = LanSecure.open(this, binding.sealedToken)
@@ -876,7 +1033,8 @@ class LinkService : Service() {
                     try {
                         val s = LanSecure.connect(addr, binding.port, binding.fp, LAN_CONNECT_TIMEOUT_MS, localNetwork())
                         try {
-                            LanSecure.auth(s, binding.phoneId, token)
+                            val authedPc = LanSecure.auth(s, binding.phoneId, token)
+                            if (authedPc != binding.pc) throw LanAuthException("protocol")
                         } catch (e: Exception) {
                             runCatching { s.close() }
                             throw e
@@ -913,12 +1071,13 @@ class LinkService : Service() {
                 c = Conn(true, s, s.inputStream, s.outputStream)
                 c.pcId = binding.pc
                 val conn = c
-                thread(name = "lan-writer", isDaemon = true) { lanWriter(conn) }
+                thread(name = "lan-writer", isDaemon = true) { connWriter(conn) }
                 // 先登记再核对一次（同蓝牙那边）：这期间切到了别的电脑就不要了
                 lanConn = c
                 val again = LanBinding.load(this)
                 if (again == null || again.pc != binding.pc || again.phoneId != binding.phoneId) {
                     if (lanConn === c) lanConn = null
+                    c.close(intentional = true)
                     throw java.io.IOException("binding changed")
                 }
                 lanPcName = binding.name
@@ -936,26 +1095,50 @@ class LinkService : Service() {
                 Log.w(TAG, "lan: ${e.message ?: e.javaClass.simpleName}")
                 lanLog("断开：${e.message ?: e.javaClass.simpleName}")
             } finally {
-                if (c != null && lanConn === c) {
-                    lanConn = null
-                    holdWifi(false)
-                    linkLost()
+                val conn = c
+                if (conn != null) {
+                    if (lanConn === conn) {
+                        lanConn = null
+                        holdWifi(false)
+                        linkLost()
+                    }
+                    conn.close()
+                } else {
+                    socket?.let { runCatching { it.close() } }
                 }
-                socket?.let { runCatching { it.close() } }
             }
             if (!alive()) break
             lanQuiet = true
             setLan(LanPhase.WAITING, binding.name)
-            nap(lanBackoff, lanKicks)
-            lanBackoff = minOf(lanBackoff * 2, maxOf(lanBackoff, 10_000L))
+            val (waitMs, nextMs) = computeBackoff(lanBackoff, screenOn)
+            nap(waitMs, lanKicks)
+            lanBackoff = nextMs
         }
     }
 
-    /** 连着 Wi-Fi 或有线网（只用流量时连不到局域网里的电脑，不白试） */
+    /** 连着 Wi-Fi、有线网，或开了手机热点 / USB 共享网络 */
     private fun onLocalNetwork(): Boolean {
         if (getSystemService(ConnectivityManager::class.java) == null) return true
-        return localNetwork() != null
+        return localNetwork() != null || hasLocalInterface()
     }
+
+    /** 手机开热点或 USB 共享网络时没有 Wi-Fi/以太网 Network 对象，但有活跃的局域网网卡 */
+    private fun hasLocalInterface(): Boolean = runCatching {
+        val en = NetworkInterface.getNetworkInterfaces() ?: return false
+        while (en.hasMoreElements()) {
+            val nif = en.nextElement()
+            if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+            val name = nif.name.lowercase()
+            if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("rmnet") ||
+                name.startsWith("ccmni") || name.startsWith("dummy")) continue
+            val addrs = nif.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val a = addrs.nextElement()
+                if (a is java.net.Inet4Address && a.isSiteLocalAddress) return true
+            }
+        }
+        false
+    }.getOrDefault(false)
 
     /** Wi-Fi 或有线网（不是 VPN 那层）：局域网的 socket 绑在它上面 */
     private fun localNetwork(): Network? {
@@ -1004,10 +1187,11 @@ class LinkService : Service() {
                     } finally {
                         runCatching { s.close() }
                     }
+                    if (paired.pcId != qr.pc) throw LanAuthException("protocol")
                     val sealed = LanSecure.seal(this, paired.token)
                     // 记在这台电脑上并切过去（原来连着别的电脑就断开，见 applyTarget）。手机已经和它蓝牙配对过的话，蓝牙也连它
                     Computers.attachLan(this, LanBinding(qr.pc, qr.name, qr.addrs, qr.port, qr.fp, paired.phoneId, sealed, lastAddr = addr), bondedBt(qr.bt))
-                    lanConn?.takeIf { it.pcId == qr.pc }?.close() // 同一台重新扫码：用新凭证重连
+                    lanConn?.takeIf { it.pcId == qr.pc }?.close(intentional = true) // 同一台重新扫码：用新凭证重连
                     retryNow()
                     lanLog("扫码绑定成功：${qr.name}（$addr）")
                     main.post { listener?.onPairResult(true, "已绑定「${qr.name}」，以后在同一个网络里会自动连上") }
@@ -1085,6 +1269,7 @@ class LinkService : Service() {
     private val lanLogLock = Any()
 
     private fun linkLost() {
+        files.onLinkLost()
         main.post { onDisconnected() }
     }
 
@@ -1143,6 +1328,8 @@ class LinkService : Service() {
                     val id = msg.optString("pc").ifBlank { null }
                     val host = msg.optString("host").ifBlank { null }
                     c.files = msg.optBoolean("files", false)
+                    c.textAck = msg.optBoolean("textAck", false)
+                    c.textDel = msg.optBoolean("textDel", false)
                     // 记下这台电脑的编号、名字。蓝牙这台原来和局域网那台记成了同一台、其实不是：拆开，这条蓝牙断开（见 applyTarget）
                     val addr = c.btAddr
                     if (id != null) c.pcId = id
@@ -1155,7 +1342,7 @@ class LinkService : Service() {
                                 linkLost()
                                 recompute()
                             }
-                            c.close()
+                            c.close(intentional = true)
                             return
                         }
                     }
@@ -1166,10 +1353,31 @@ class LinkService : Service() {
                     files.onReply(msg)
                     continue
                 }
+                "textAck" -> {
+                    inFlightTexts.remove(msg.optLong("id"))
+                    continue
+                }
             }
             // 蓝牙连的是另一台电脑：它的配置、提示不要（布局会来回跳）；刚切走的那台（还没关掉）也不要
             if (foreign(c) || (c !== btConn && c !== lanConn)) continue
-            main.post { onMessage(msg) }
+            when (msg.optString("t")) {
+                "clipImg" -> ClipSync.postTask {
+                    if (ClipSync.enabled(lastConfig)) {
+                        ClipSync.imageStart(this, msg)
+                        main.post { listener?.onLinkMessage(msg) }
+                    }
+                }
+                "clipImgPart" -> ClipSync.postTask { ClipSync.imagePart(msg) }
+                "clipImgCancel" -> ClipSync.postTask {
+                    ClipSync.imageCancel(msg)
+                    main.post { listener?.onLinkMessage(msg) }
+                }
+                "clipImgEnd" -> ClipSync.postTask {
+                    ClipSync.imageEnd(this, msg)?.let { msg.put("ok", it) }
+                    main.post { listener?.onLinkMessage(msg) }
+                }
+                else -> main.post { onMessage(msg) }
+            }
         }
     }
 
@@ -1199,11 +1407,6 @@ class LinkService : Service() {
             }
             "lan" -> updateLanAddress(msg)
             "clip" -> if (ClipSync.enabled(lastConfig)) ClipSync.receive(this, msg.optString("s"))
-            "clipImg" -> if (ClipSync.enabled(lastConfig)) ClipSync.imageStart(this, msg)
-            "clipImgPart" -> ClipSync.imagePart(msg)
-            "clipImgCancel" -> ClipSync.imageCancel(msg)
-            // 界面看 ok 提示一声
-            "clipImgEnd" -> ClipSync.imageEnd(this, msg)?.let { msg.put("ok", it) }
         }
         listener?.onLinkMessage(msg)
     }
@@ -1225,8 +1428,9 @@ class LinkService : Service() {
     }
 
     private fun writeLoop() {
-        while (true) {
+        while (!destroyed) {
             val item = outbox.take()
+            if (item === WRITER_STOP || destroyed) return
             val line = when (item) {
                 is MoveBatch -> synchronized(accLock) {
                     if (openMove === item) openMove = null
@@ -1373,6 +1577,7 @@ class LinkService : Service() {
         private const val NOTIFY_ID = 1
         /** 请求暂停 / 恢复后最多等这么久电脑推来新配置 */
         private const val ENABLE_TIMEOUT_MS = 4000L
+        private val WRITER_STOP = Any()
         /** 局域网每个地址连接 + 握手最多等多久；扫码配对时多给一点 */
         private const val LAN_CONNECT_TIMEOUT_MS = 2500
         private const val PAIR_CONNECT_TIMEOUT_MS = 4000
@@ -1384,6 +1589,38 @@ class LinkService : Service() {
         private const val THAW_GAP_MS = 3000L
         /** 电脑说正连着另一部手机：隔久一点再试，别和那部来回抢 */
         private const val BUSY_BACKOFF_MS = 30_000L
+        /** 亮屏重连退避上限（10 秒）；息屏时大幅拉长到 60 秒～5 分钟省电（亮屏/Wi-Fi 恢复会立刻唤醒） */
+        internal const val MAX_BACKOFF_SCREEN_ON_MS = 10_000L
+        internal const val SCREEN_OFF_BACKOFF_MIN_MS = 60_000L
+        internal const val MAX_BACKOFF_SCREEN_OFF_MS = 5 * 60_000L
+
+        internal fun computeBackoff(current: Long, screenOn: Boolean): Pair<Long, Long> {
+            return if (screenOn) {
+                val wait = current.coerceAtLeast(1000L)
+                val next = if (current >= BUSY_BACKOFF_MS) MAX_BACKOFF_SCREEN_ON_MS else minOf(wait * 2, MAX_BACKOFF_SCREEN_ON_MS)
+                wait to next
+            } else {
+                val wait = maxOf(current, SCREEN_OFF_BACKOFF_MIN_MS).coerceAtMost(MAX_BACKOFF_SCREEN_OFF_MS)
+                val next = minOf(wait * 2, MAX_BACKOFF_SCREEN_OFF_MS)
+                wait to next
+            }
+        }
+
+        /** 按发送顺序把多条未送达的 (del, text) 合成一段干净文字，避免退格改写后的前后两版重复暂存 */
+        internal fun mergeRescuedText(edits: List<Pair<Int, String>>): String {
+            val sb = StringBuilder()
+            for ((del, text) in edits) {
+                var toRemove = del
+                while (toRemove > 0 && sb.isNotEmpty()) {
+                    val lastIdx = sb.length - 1
+                    val removeChars = if (lastIdx > 0 && Character.isLowSurrogate(sb[lastIdx]) && Character.isHighSurrogate(sb[lastIdx - 1])) 2 else 1
+                    sb.setLength(sb.length - removeChars)
+                    toRemove--
+                }
+                if (text.isNotEmpty()) sb.append(text)
+            }
+            return sb.toString()
+        }
         /** 和电脑端 link.rs 里的 SERVICE_UUID 一致。 */
         val SERVICE_UUID: UUID = UUID.fromString("5f6a1c2e-8b3d-4e7f-9a10-2b3c4d5e6f70")
 

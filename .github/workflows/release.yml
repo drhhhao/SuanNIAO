@@ -68,6 +68,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pc
+      - name: 测试
+        working-directory: pc
+        run: cargo test --locked -- --test-threads=1
+
       - name: 编译
         working-directory: pc
         run: cargo build --release --locked
@@ -106,6 +110,10 @@ jobs:
           if [ -z "$KEYSTORE_BASE64" ]; then echo "::error::仓库的加密变量里没有 SUANNIAO_KEYSTORE_BASE64"; exit 1; fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "SUANNIAO_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+      - name: 测试
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --no-daemon
+
       - name: 编译
         working-directory: android
         env:

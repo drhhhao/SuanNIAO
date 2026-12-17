@@ -24,8 +24,8 @@ use base64::Engine;
 use serde_json::{json, Value};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{FOLDERID_Downloads, ILCreateFromPathW, ILFree, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, KNOWN_FOLDER_FLAG};
 
 use crate::{clipboard, clipsync, log, state, tray};
 
@@ -38,6 +38,7 @@ struct Incoming {
     /// 手机说的大小；None = 不知道
     size: Option<u64>,
     got: u64,
+    last_space_check: u64,
     dir: PathBuf,
     temp: PathBuf,
     out: BufWriter<File>,
@@ -62,14 +63,31 @@ static BATCHES: Mutex<Option<HashMap<u64, Batch>>> = Mutex::new(None);
 
 /// 电脑上至少留这么多空间：别把盘写满
 const KEEP_FREE: u64 = 200 << 20;
+const UNKNOWN_SIZE_MAX: u64 = 4u64 << 30;
+const SPACE_CHECK_STEP: u64 = 4 << 20;
+const CLIP_IMAGE_READ_LIMIT: u64 = 64 << 20;
 
 impl Receiver {
     pub fn new(via: &'static str) -> Self {
         Self { via, files: HashMap::new() }
     }
 
-    /// 处理 fileStart / filePart / fileEnd / fileCancel，返回要回给手机的消息
+    /// 处理 fileStart / filePart / fileEnd / fileCancel / fileSkip / batchDone，返回要回给手机的消息
     pub fn handle(&mut self, kind: &str, msg: &Value) -> Option<Value> {
+        match kind {
+            "fileSkip" => {
+                let batch = msg.get("batch").and_then(Value::as_u64)?;
+                let count = msg.get("count").and_then(Value::as_u64).unwrap_or(1).max(1);
+                batch_progress(batch, count, None);
+                return None;
+            }
+            "batchDone" => {
+                let batch = msg.get("batch").and_then(Value::as_u64)?;
+                finish_batch_early(batch);
+                return None;
+            }
+            _ => {}
+        }
         let id = msg.get("id").and_then(Value::as_u64)?;
         match kind {
             "fileStart" => Some(match self.start(id, msg) {
@@ -88,6 +106,19 @@ impl Receiver {
                         incoming.got += bytes.len() as u64;
                         if incoming.size.is_some_and(|size| incoming.got > size) {
                             return Err("比说好的大小多".into());
+                        }
+                        if incoming.size.is_none() {
+                            if incoming.got > UNKNOWN_SIZE_MAX {
+                                return Err("文件超过 4 GB 上限".into());
+                            }
+                            if incoming.got - incoming.last_space_check >= SPACE_CHECK_STEP {
+                                incoming.last_space_check = incoming.got;
+                                if let Some(free) = free_space(&incoming.dir) {
+                                    if free <= KEEP_FREE {
+                                        return Err("电脑磁盘空间不够".into());
+                                    }
+                                }
+                            }
                         }
                         incoming.out.write_all(&bytes).map_err(|e| format!("写不进去：{e}"))
                     });
@@ -122,8 +153,9 @@ impl Receiver {
         let size = msg.get("size").and_then(Value::as_i64).filter(|s| *s >= 0).map(|s| s as u64);
         let dir = folder();
         std::fs::create_dir_all(&dir).map_err(|e| format!("建不了文件夹 {}：{e}", dir.display()))?;
-        if let (Some(size), Some(free)) = (size, free_space(&dir)) {
-            if size + KEEP_FREE > free {
+        if let Some(free) = free_space(&dir) {
+            let need = size.unwrap_or(0) + KEEP_FREE;
+            if need > free {
                 return Err(format!("电脑上 {} 所在的盘空间不够（还剩 {}）", dir.display(), human(free)));
             }
         }
@@ -134,7 +166,7 @@ impl Receiver {
         let file = File::create(&temp).map_err(|e| format!("建不了文件：{e}"))?;
         let (batch, index, count) = (num("batch").unwrap_or(id), num("index").unwrap_or(0), num("count").unwrap_or(1).max(1));
         {
-            let mut batches = BATCHES.lock().unwrap();
+            let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
             let batches = batches.get_or_insert_with(HashMap::new);
             batches.retain(|_, b| b.at.elapsed() < Duration::from_secs(6 * 3600));
             batches.entry(batch).or_insert_with(|| Batch { count, done: Vec::new(), failed: 0, at: Instant::now() });
@@ -152,6 +184,7 @@ impl Receiver {
                 name,
                 size,
                 got: 0,
+                last_space_check: 0,
                 dir,
                 temp,
                 out: BufWriter::with_capacity(256 << 10, file),
@@ -223,7 +256,7 @@ impl Drop for Receiver {
 /// 一批里又好了（或者失败了）一个；都有结果了就放进剪贴板、弹通知
 fn batch_progress(batch: u64, count: u64, done: Option<(u64, PathBuf)>) {
     let finished = {
-        let mut batches = BATCHES.lock().unwrap();
+        let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
         let batches = batches.get_or_insert_with(HashMap::new);
         let entry = batches.entry(batch).or_insert_with(|| Batch { count, done: Vec::new(), failed: 0, at: Instant::now() });
         match done {
@@ -236,6 +269,19 @@ fn batch_progress(batch: u64, count: u64, done: Option<(u64, PathBuf)>) {
             None
         }
     };
+    dispatch_batch(finished);
+}
+
+/// 手机发来 batchDone：本批所有文件已发送/跳过完毕，立即交付已收好的部分（避免有文件本地跳过未发导致永久挂起）
+fn finish_batch_early(batch_id: u64) {
+    let finished = {
+        let mut batches = BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        batches.as_mut().and_then(|map| map.remove(&batch_id))
+    };
+    dispatch_batch(finished);
+}
+
+fn dispatch_batch(finished: Option<Batch>) {
     if let Some(mut batch) = finished {
         batch.done.sort_by_key(|(index, _)| *index);
         let paths: Vec<PathBuf> = batch.done.into_iter().map(|(_, path)| path).collect();
@@ -296,6 +342,9 @@ fn is_image(path: &Path) -> bool {
 /// 太大（超过 4000 万像素）的不放图片，放文件
 fn load_image(path: &Path) -> Option<(image::RgbaImage, Option<Vec<u8>>)> {
     use image::ImageDecoder;
+    if std::fs::metadata(path).ok()?.len() > CLIP_IMAGE_READ_LIMIT {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
     let png = reader.format() == Some(image::ImageFormat::Png);
@@ -312,9 +361,28 @@ fn load_image(path: &Path) -> Option<(image::RgbaImage, Option<Vec<u8>>)> {
     Some((image.to_rgba8(), if png { Some(bytes) } else { None }))
 }
 
-/// 在资源管理器里打开所在文件夹并选中它（点了托盘通知）
+/// 在资源管理器里打开所在文件夹并选中它（用 SHOpenFolderAndSelectItems，支持含逗号的文件名）
 pub fn reveal(file: &Path) {
-    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", file.display())).spawn();
+    let path = file.to_path_buf();
+    std::thread::spawn(move || {
+        let wide = HSTRING::from(path.as_os_str());
+        let ok = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let pidl = ILCreateFromPathW(&wide);
+            let res = if !pidl.is_null() {
+                let r = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                ILFree(Some(pidl));
+                r
+            } else {
+                false
+            };
+            CoUninitialize();
+            res
+        };
+        if !ok {
+            let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", path.display())).spawn();
+        }
+    });
 }
 
 /// 存文件的文件夹（设置里没改就是「下载\蒜鸟」）
@@ -425,5 +493,18 @@ mod tests {
         std::fs::write(dir.join("README"), b"x").unwrap();
         assert_eq!(unique(&dir, "README"), dir.join("README (1)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skipped_file_still_allows_batch_delivery_check() {
+        let mut recv = Receiver::new("test");
+        let batch_id = 999_001u64;
+        batch_progress(batch_id, 2, Some((0, PathBuf::from("a.txt"))));
+        // 仅收到 1 个时批次尚未完成
+        assert!(BATCHES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&batch_id)));
+        // 第 2 个跳过：批次应被取出并消费，不再永久挂起
+        assert!(recv.handle("fileSkip", &json!({"batch": batch_id, "count": 2})).is_none());
+        assert!(!BATCHES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&batch_id)));
+        assert!(clean_name("报告, 2026.pdf") == "报告, 2026.pdf");
     }
 }

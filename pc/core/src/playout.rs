@@ -22,6 +22,12 @@ const SPAN_MAX: f64 = 25.0;
 const SPAN_NEW: f64 = 8.0;
 /// 「到达 − 开始」突然差出这么多：钟跳了（换了手机、手机重启过），以前记的作废
 const CLOCK_JUMP: f64 = 1000.0;
+/// 触控板静置超过这么久（5 秒）：重新建立基线，免得手机休眠/时钟漂移 50～1000 ms 污染 fastest
+const IDLE_RESET_MS: f64 = 5000.0;
+/// 连续这么多条都比 fastest + max_lag 慢：说明链路或时钟基线整体漂移了，丢掉陈旧历史迅速恢复
+const SHIFT_RESET_STREAK: usize = 15;
+/// 单次突发尖峰对初始 lag 的最大额外抬升（ms）：既保住常规晚到不跳，又防止极端卡顿拖慢恢复
+const MAX_SPIKE_EXCESS_MS: f64 = 200.0;
 /// 旧版手机 App 不带 ts：拿到达时间顶上，一起涌进来的几条至少隔开 NO_TS_GAP
 const NO_TS_GAP: f64 = 4.0;
 const NO_TS_JOIN: f64 = 100.0;
@@ -70,6 +76,7 @@ pub struct Playout {
     lag: f64,
     last_need: f64,
     last_take: f64,
+    shift_streak: usize,
 }
 
 impl Playout {
@@ -85,11 +92,31 @@ impl Playout {
             lag: 0.0,
             last_need: 0.0,
             last_take: 0.0,
+            shift_streak: 0,
         }
+    }
+
+    /// 断线、重连或切换链路时清空历史与待回放队列，重新学习时钟基线
+    pub fn reset(&mut self) {
+        self.spans.clear();
+        self.last_ts = None;
+        self.last_arrival = f64::NEG_INFINITY;
+        self.history.clear();
+        self.fastest = 0.0;
+        self.target = 0.0;
+        self.lag = 0.0;
+        self.last_need = 0.0;
+        self.last_take = 0.0;
+        self.shift_streak = 0;
     }
 
     /// 收到一段移动。now：到达时间；ts：这段移动最后一个触摸点的手机时间（旧版手机 App 不带）
     pub fn push(&mut self, now: f64, ts: Option<f64>, dx: f64, dy: f64) {
+        if self.last_arrival.is_finite() && now - self.last_arrival > IDLE_RESET_MS {
+            self.history.clear();
+            self.last_ts = None;
+            self.shift_streak = 0;
+        }
         let ts = ts.unwrap_or(match self.last_ts {
             Some(last) if now - self.last_arrival < NO_TS_JOIN => now.max(last + NO_TS_GAP),
             _ => now,
@@ -104,8 +131,8 @@ impl Playout {
         let need = now - start;
         self.learn(need);
         if self.spans.is_empty() {
-            // 前面的都放完了：这是新的一下，或者这条来晚了。按目标延迟放；已经晚了就从现在开始放，不跳
-            self.lag = self.target.max(need);
+            // 前面的都放完了：这是新的一下，或者这条来晚了。按目标延迟放；已经晚了就从现在开始放（但限制单次极端尖峰对 lag 的抬升）
+            self.lag = need.min(self.target + MAX_SPIKE_EXCESS_MS).max(self.target);
             self.last_take = now;
         }
         self.spans.push_back(Span { start, end, dx, dy, done: 0.0 });
@@ -114,6 +141,19 @@ impl Playout {
     fn learn(&mut self, need: f64) {
         if !self.history.is_empty() && (need - self.fastest).abs() > CLOCK_JUMP {
             self.history.clear();
+            self.shift_streak = 0;
+        }
+        if !self.history.is_empty() && need > self.fastest + self.tuning.max_lag {
+            self.shift_streak += 1;
+            if self.shift_streak >= SHIFT_RESET_STREAK {
+                let keep = SHIFT_RESET_STREAK.saturating_sub(1);
+                while self.history.len() > keep {
+                    self.history.pop_front();
+                }
+                self.shift_streak = 0;
+            }
+        } else {
+            self.shift_streak = 0;
         }
         if self.history.len() == HISTORY {
             self.history.pop_front();
@@ -284,6 +324,73 @@ mod tests {
         p.push(1_000_000.0, Some(10.0), 8.0, 0.0);
         let [_, target, lag] = p.stats();
         assert!(target <= WARMUP_WAIT + 1e-9 && lag <= WARMUP_WAIT + 1e-9, "target {target} lag {lag}");
+    }
+
+    #[test]
+    fn idle_gap_resets_history_on_moderate_clock_drift() {
+        let mut p = Playout::new(Tuning::default());
+        // 正常建立基线（钟差 5 ms）
+        for i in 0..50 {
+            let ts = 1000.0 + i as f64 * 8.0;
+            p.push(ts + 5.0, Some(ts), 4.0, 0.0);
+            p.take(ts + 5.0);
+        }
+        p.flush();
+        // 静置 6 秒（> 5s），手机时钟漂移了 200 ms（< 1000 ms CLOCK_JUMP）
+        let ts = 7000.0;
+        p.push(ts + 205.0, Some(ts), 4.0, 0.0);
+        let [need_rel, target, lag] = p.stats();
+        assert!(need_rel.abs() < 1e-9, "idle reset should re-anchor fastest, got {need_rel}");
+        assert!(target <= WARMUP_WAIT + 1e-9 && lag <= WARMUP_WAIT + 1e-9, "target {target} lag {lag}");
+    }
+
+    #[test]
+    fn reset_clears_stale_baseline() {
+        let mut p = Playout::new(Tuning::default());
+        for i in 0..40 {
+            let ts = 1000.0 + i as f64 * 8.0;
+            p.push(ts + 5.0, Some(ts), 4.0, 0.0);
+        }
+        p.reset();
+        assert!(p.is_empty());
+        p.push(2000.0, Some(1600.0), 4.0, 0.0);
+        let [need_rel, target, _] = p.stats();
+        assert!(need_rel.abs() < 1e-9, "need_rel {need_rel}");
+        assert!(target <= WARMUP_WAIT + 1e-9, "target {target}");
+    }
+
+    #[test]
+    fn sustained_baseline_shift_recovers_quickly() {
+        let mut p = Playout::new(Tuning::default());
+        // 先跑 50 条稳定在 +5 ms
+        for i in 0..50 {
+            let ts = 1000.0 + i as f64 * 8.0;
+            p.push(ts + 5.0, Some(ts), 4.0, 0.0);
+            p.take(ts + 5.0);
+        }
+        // 突然链路切换/时钟漂移了 +120 ms（< 1000 ms），持续 20 条
+        for i in 50..70 {
+            let ts = 1000.0 + i as f64 * 8.0;
+            p.push(ts + 125.0, Some(ts), 4.0, 0.0);
+            p.take(ts + 125.0);
+        }
+        let [need_rel, _, _] = p.stats();
+        assert!(need_rel < 20.0, "fastest should have re-anchored after sustained shift, got {need_rel}");
+    }
+
+    #[test]
+    fn extreme_single_spike_bounds_lag_inflation() {
+        let mut p = Playout::new(Tuning::default());
+        for i in 0..50 {
+            let ts = 1000.0 + i as f64 * 8.0;
+            p.push(ts + 5.0, Some(ts), 4.0, 0.0);
+            p.flush();
+        }
+        // 单次极端 800 ms 抖动（< 1000 ms CLOCK_JUMP）
+        let ts = 1000.0 + 50.0 * 8.0;
+        p.push(ts + 805.0, Some(ts), 4.0, 0.0);
+        let [_, target, lag] = p.stats();
+        assert!(lag <= target + MAX_SPIKE_EXCESS_MS + 1e-9, "lag {lag} inflated unboundedly over target {target}");
     }
 
     /// 拿 SUANNIAO_TRACE 记下的真实时序离线回放，调参数用。输出和 trace 一样的格式（cursor 换成回放的结果）：

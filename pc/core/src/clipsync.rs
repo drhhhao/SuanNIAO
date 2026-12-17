@@ -10,7 +10,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Instant;
 
 use base64::Engine;
@@ -23,6 +23,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[cfg(debug_assertions)]
 use crate::util::preview;
 use crate::clipboard::Shared;
 use crate::{clipboard, clipimage, link, log, state};
@@ -52,11 +53,33 @@ fn own_change() -> bool {
 }
 /// 上一次同步的文字（发出去的或者收到的）
 static LAST: Mutex<String> = Mutex::new(String::new());
-/// 图片编好以后最多这么大，再大就编成 JPEG、缩小：小米 13 实测蓝牙上约 55 KB/s，512 KB 要传 9 秒左右
-pub const MAX_IMAGE_BYTES: usize = 512 << 10;
-/// 每块原始字节数（Base64 以后约 21 KB 一行）：一块一块地发，传图片时别的消息（心跳回复、配置）也插得进去。
-/// 实测 8 KB、16 KB 差不多（49～59 KB/s），48 KB 反而慢（33～42 KB/s）
-const IMAGE_CHUNK: usize = 16 << 10;
+/// 图片编好以后最多这么大（蓝牙按 512 KB；局域网按 4 MB，避免过糊）
+pub const MAX_IMAGE_BYTES_BT: usize = 512 << 10;
+pub const MAX_IMAGE_BYTES_LAN: usize = 4 << 20;
+const IMAGE_CHUNK_BT: usize = 4 << 10;
+const IMAGE_CHUNK_LAN: usize = 64 << 10;
+/// 后台异步发送剪贴板文本的通道：不在 WM_CLIPBOARDUPDATE 窗口回调里做阻塞网络 I/O
+static TEXT_TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+
+fn text_sender() -> &'static mpsc::Sender<String> {
+    TEXT_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("clip-text".into())
+            .spawn(move || {
+                while let Ok(text) = rx.recv() {
+                    if link::send_to_phone(&json!({"t": "clip", "s": text})) {
+                        #[cfg(debug_assertions)]
+                        log!("📋 电脑上复制的 {} 字已同步到手机：{}", text.chars().count(), preview(&text));
+                        #[cfg(not(debug_assertions))]
+                        log!("📋 电脑上复制的 {} 字已同步到手机", text.chars().count());
+                    }
+                }
+            })
+            .expect("start clip-text");
+        tx
+    })
+}
 /// 要同步新内容（新的文字、另一张图片）时加一：正在传的图片发现变了就不传了
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// 上一次发出去的图片（原始剪贴板内容的指纹），同一张不重发
@@ -157,9 +180,7 @@ fn send_text(text: String) {
     // 正在传的图片不传了；以后再复制同一张图片照样发
     GENERATION.fetch_add(1, Ordering::Relaxed);
     LAST_IMAGE.store(0, Ordering::Relaxed);
-    if link::send_to_phone(&json!({"t": "clip", "s": text})) {
-        log!("📋 电脑上复制的 {} 字已同步到手机：{}", text.chars().count(), preview(&text));
-    }
+    let _ = text_sender().send(text);
 }
 
 /// 新的图片：同一张（一次复制常常来两三次剪贴板通知）不重发，也不打断正在传的
@@ -183,8 +204,17 @@ fn start_image(image: Shared) {
 }
 
 fn send_image(image: Shared, generation: u64) {
+    let Some(conn) = link::active_conn() else {
+        LAST_IMAGE.store(0, Ordering::Relaxed);
+        return;
+    };
+    let (max_bytes, chunk_size) = if conn.kind() == link::Kind::Lan {
+        (MAX_IMAGE_BYTES_LAN, IMAGE_CHUNK_LAN)
+    } else {
+        (MAX_IMAGE_BYTES_BT, IMAGE_CHUNK_BT)
+    };
     let started = Instant::now();
-    let encoded = match clipimage::encode(image, MAX_IMAGE_BYTES) {
+    let encoded = match clipimage::encode(image, max_bytes) {
         Ok(encoded) => encoded,
         Err(why) => {
             log!("🖼 电脑上复制的图片没同步到手机：{why}");
@@ -201,25 +231,33 @@ fn send_image(image: Shared, generation: u64) {
     let what = format!("{kind} {}×{}，{} KB", encoded.width, encoded.height, size.div_ceil(1024));
     let encode_ms = started.elapsed().as_millis();
     let header = json!({"t": "clipImg", "id": id, "mime": encoded.mime, "size": size, "w": encoded.width, "h": encoded.height});
-    if !link::send_to_phone(&header) {
+    if !link::send_on(&conn, &header) {
         LAST_IMAGE.store(0, Ordering::Relaxed);
         return;
     }
     let sending = Instant::now();
-    for chunk in encoded.bytes.chunks(IMAGE_CHUNK) {
+    let is_bt = conn.kind() == link::Kind::Bt;
+    for chunk in encoded.bytes.chunks(chunk_size) {
         if !current() {
-            link::send_to_phone(&json!({"t": "clipImgCancel", "id": id}));
+            link::send_on(&conn, &json!({"t": "clipImgCancel", "id": id}));
             log!("🖼 图片（{what}）还没传完剪贴板又变了，不传了");
             return;
         }
         let data = base64::engine::general_purpose::STANDARD.encode(chunk);
-        if !link::send_to_phone(&json!({"t": "clipImgPart", "id": id, "d": data})) {
+        let chunk_started = Instant::now();
+        if !link::send_on(&conn, &json!({"t": "clipImgPart", "id": id, "d": data})) {
             log!("🖼 图片（{what}）没传完：手机断开了");
             LAST_IMAGE.store(0, Ordering::Relaxed);
             return;
         }
+        if is_bt {
+            // 蓝牙串口按 4 KB 分块并适当让步，避免堵死写队列、饿死心跳或触发 5 秒写超时
+            let base_ms = if link::recent_rx(std::time::Duration::from_millis(500)) { 35 } else { 15 };
+            let adaptive_ms = (chunk_started.elapsed().as_millis() as u64 / 2).min(60);
+            std::thread::sleep(std::time::Duration::from_millis(base_ms.max(adaptive_ms)));
+        }
     }
-    link::send_to_phone(&json!({"t": "clipImgEnd", "id": id}));
+    link::send_on(&conn, &json!({"t": "clipImgEnd", "id": id}));
     let secs = sending.elapsed().as_secs_f64();
     log!(
         "🖼 电脑上复制的图片已同步到手机（{what}），编码 {encode_ms} ms，传输 {secs:.1} 秒（约 {:.0} KB/s）",
@@ -242,7 +280,10 @@ pub fn from_phone(text: &str) {
     }
     match write_own(|| clipboard::set_text(text)) {
         Some(_) => {
+            #[cfg(debug_assertions)]
             log!("📋 手机上复制的 {} 字已放进电脑剪贴板：{}", text.chars().count(), preview(text));
+            #[cfg(not(debug_assertions))]
+            log!("📋 手机上复制的 {} 字已放进电脑剪贴板", text.chars().count());
         }
         None => log!("⚠ 手机发来的剪贴板没放进去：剪贴板被别的程序占着"),
     }

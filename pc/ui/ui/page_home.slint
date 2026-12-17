@@ -1,0 +1,637 @@
+import { LanPhoneRow, ModuleItem, OverviewRow, RecentItem, Theme } from "./types.slint";
+import { Card, CardHead, CheckRow, Chip, GhostButton, Icon, KeyRow, KeyTile, Muted, Page, PageHead, PhonePreview, PrimaryButton, TableHead } from "./widgets.slint";
+
+component FeedRow inherits Rectangle {
+    in property <RecentItem> item;
+    in property <bool> first;
+    property <bool> shown: false;
+    height: 56px;
+    opacity: root.shown ? 1 : 0;
+    animate opacity { duration: 300ms; easing: ease-out; }
+    init => {
+        root.shown = true;
+    }
+    if !root.first: Rectangle {
+        y: 0;
+        height: 1px;
+        background: Theme.line;
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            KeyTile {
+                size: 30px;
+                icon: root.item.icon;
+                glyph: root.item.glyph;
+                tone: root.item.tone;
+                kind: root.item.kind == "voice" ? "voiceButton" : "button";
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.count > 1 ? root.item.title + " ×" + root.item.count : root.item.title;
+                color: Theme.fg;
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.detail;
+                color: Theme.mut;
+                font-size: 12.5px;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.item.time;
+            color: Theme.mut;
+            font-size: 11.5px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// ───────────────────────── 首页 ─────────────────────────
+
+component Stat inherits HorizontalLayout {
+    in property <image> icon;
+    in property <string> value;
+    in property <string> label;
+    // 窗口窄时文字可以收成省略号（设备名可能很长）
+    in property <bool> shrink: false;
+    in property <color> value-color: Theme.fg;
+    spacing: 8px;
+    Icon {
+        source: root.icon;
+        size: 16px;
+        tint: root.value-color;
+    }
+    Text {
+        text: root.value;
+        color: root.value-color;
+        font-size: 19px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: root.shrink ? TextOverflow.elide : TextOverflow.clip;
+    }
+    Text {
+        text: root.label;
+        color: Theme.fg2;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: root.shrink ? TextOverflow.elide : TextOverflow.clip;
+    }
+    @children
+}
+
+// 首页「连接手机」里局域网那一项：绑过手机就写绑了谁、在不在线；没绑过提示也可以扫码，旁边给个「显示二维码」
+component LanCheck inherits HorizontalLayout {
+    in property <[LanPhoneRow]> phones;
+    in property <bool> up;
+    callback pair();
+    spacing: 10px;
+    CheckRow {
+        horizontal-stretch: 1;
+        state: root.up ? 1 : -1;
+        title: root.phones.length == 0 ? "局域网（可选）" : "局域网：已绑定 " + root.phones[0].name + (root.phones.length > 1 ? " 等 " + root.phones.length + " 部" : "");
+        note: root.phones.length == 0 ? "在「设置 → 扫码连接」里绑定" : root.up ? "在线，正在连上…" : "不在线：连同一个网络就会连上";
+    }
+    if root.phones.length == 0: VerticalLayout {
+        alignment: center;
+        GhostButton {
+            small: true;
+            text: "显示二维码";
+            has-icon: true;
+            icon: @image-url("../icons/qr.svg");
+            clicked => {
+                root.pair();
+            }
+        }
+    }
+}
+
+export component HomePage inherits Page {
+    in property <string> greeting;
+    in property <string> date-text;
+    in property <bool> core-running;
+    in property <bool> connected;
+    in property <string> device;
+    in property <string> since-text;
+    in property <int> today-presses;
+    in property <int> today-voice;
+    in property <[OverviewRow]> rows;
+    in property <int> max-today;
+    in property <[RecentItem]> recent;
+    // 手机布局卡片：第一页（主页）
+    in property <[ModuleItem]> home-modules;
+    in property <string> home-page-name;
+    in property <int> columns;
+    in property <int> grid-rows;
+    in property <int> page-count;
+    // 手机电量（-1 = 不知道）、当前方案
+    in property <int> battery-level: -1;
+    in property <bool> battery-charging;
+    in property <string> profile-name;
+    // 同步：0 未连接 1 已同步 2 等手机确认 3 手机没有确认
+    in property <int> sync-state;
+    in property <string> sync-text;
+    // 连接自检：1 好了、0 有问题、-1 不知道
+    in property <int> check-bluetooth: -1;
+    in property <int> check-paired: -1;
+    in property <string> bluetooth-note;
+    in property <string> paired-note;
+    // 扫码绑定过的手机（局域网）
+    in property <[LanPhoneRow]> lan-phones;
+    // 第一次用：问一句要不要开机自启
+    in property <bool> ask-autostart;
+    // 窗口窄：数字条里不写连了多久（手机圆标的浮层里有）
+    in property <bool> narrow;
+    callback open-folder();
+    callback start-core();
+    callback goto(int);
+    callback open-key(int);
+    callback autostart-answer(bool);
+    callback recheck();
+    callback open-tutorial();
+    // 「显示二维码」：扫码绑定手机
+    callback lan-pair();
+    property <bool> trouble: false;
+    // 用局域网的人（绑过手机）：蓝牙那几项没过不算出问题，显示成灰圈
+    property <bool> uses-lan: root.lan-phones.length > 0;
+    property <bool> lan-up: root.core-running && root.uses-lan && (root.lan-phones[0].online || (root.lan-phones.length > 1 && root.lan-phones[1].online));
+    property <bool> low: root.battery-level >= 0 && root.battery-level <= 20 && !root.battery-charging;
+    VerticalLayout {
+        alignment: start;
+        spacing: 16px;
+        PageHead {
+            note: root.date-text;
+            title: root.greeting;
+            GhostButton {
+                text: "配置文件夹";
+                has-icon: true;
+                icon: @image-url("../icons/folder.svg");
+                clicked => {
+                    root.open-folder();
+                }
+            }
+            GhostButton {
+                text: "使用教程";
+                has-icon: true;
+                icon: @image-url("../icons/help.svg");
+                clicked => {
+                    root.open-tutorial();
+                }
+            }
+        }
+        // 第一次用：问一句开机自启（关掉就不再问）
+        if root.ask-autostart: Card {
+            HorizontalLayout {
+                padding: 14px;
+                padding-left: 16px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        source: @image-url("../icons/power.svg");
+                        size: 17px;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 2px;
+                    Text {
+                        text: "开机时自动启动后台？";
+                        color: Theme.fg;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                    }
+                    Muted {
+                        text: "开了以后不开这个窗口，手机也能连。在「设置」里能改。";
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    GhostButton {
+                        small: true;
+                        text: "不用了";
+                        clicked => {
+                            root.autostart-answer(false);
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    PrimaryButton {
+                        text: "开机自启";
+                        clicked => {
+                            root.autostart-answer(true);
+                        }
+                    }
+                }
+            }
+        }
+        // 数字条：连接、电量、今天的用量（内存只在侧栏显示）
+        Rectangle {
+            height: 56px;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: Theme.soft;
+            HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 18px;
+                // 设备名太长就省略（窄的时候先收它）
+                Stat {
+                    icon: @image-url("../icons/phone.svg");
+                    shrink: true;
+                    horizontal-stretch: 0;
+                    min-width: 0px;
+                    max-width: 340px;
+                    value: root.connected ? root.device : root.core-running ? "未连接" : "后台未运行";
+                    label: root.connected && !root.narrow ? root.since-text : "";
+                }
+                if root.connected && root.battery-level >= 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 20px;
+                        background: Theme.line2;
+                    }
+                }
+                if root.connected && root.battery-level >= 0: Stat {
+                    icon: root.battery-charging ? @image-url("../icons/bolt.svg") : @image-url("../icons/battery.svg");
+                    value: root.battery-level + "%";
+                    value-color: root.low ? Theme.low : Theme.fg;
+                    label: root.battery-charging ? "充电中" : root.low ? "电量低" : "手机电量";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 20px;
+                        background: Theme.line2;
+                    }
+                }
+                Stat {
+                    icon: @image-url("../icons/kbd.svg");
+                    value: root.today-presses;
+                    label: "次按键 · 今天";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 1px;
+                        height: 20px;
+                        background: Theme.line2;
+                    }
+                }
+                Stat {
+                    icon: @image-url("../icons/mic.svg");
+                    value: root.today-voice;
+                    label: "字语音 · 今天";
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+        // 没连上：三步自检
+        if !root.connected: Card {
+            VerticalLayout {
+                alignment: start;
+                CardHead {
+                    title: root.core-running ? "连接手机" : "后台未运行";
+                    icon: root.uses-lan ? @image-url("../icons/wifi.svg") : @image-url("../icons/bluetooth.svg");
+                    VerticalLayout {
+                        alignment: center;
+                        Chip {
+                            dot: true;
+                            tone: 2;
+                            text: "未连接";
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    if root.core-running: VerticalLayout {
+                        alignment: center;
+                        GhostButton {
+                            small: true;
+                            text: "重新检查";
+                            clicked => {
+                                root.recheck();
+                            }
+                        }
+                    }
+                    if !root.core-running: VerticalLayout {
+                        alignment: center;
+                        PrimaryButton {
+                            text: "启动后台";
+                            has-icon: true;
+                            icon: @image-url("../icons/power.svg");
+                            clicked => {
+                                root.start-core();
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    padding-bottom: 12px;
+                    if !root.core-running: Muted {
+                        text: "后台没在运行，手机连不上。";
+                        font-size: 12.5px;
+                    }
+                    // 用局域网的人：局域网放第一项
+                    if root.uses-lan: LanCheck {
+                        phones: root.lan-phones;
+                        up: root.lan-up;
+                        pair => {
+                            root.lan-pair();
+                        }
+                    }
+                    CheckRow {
+                        state: root.uses-lan && root.check-bluetooth == 0 ? -1 : root.check-bluetooth;
+                        title: root.check-bluetooth == 0 ? "电脑蓝牙没开" : "电脑蓝牙已打开";
+                        note: root.uses-lan && root.check-bluetooth == 0 ? "只用局域网的话可以不管" : root.bluetooth-note;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        CheckRow {
+                            horizontal-stretch: 1;
+                            state: root.uses-lan && root.check-paired == 0 ? -1 : root.check-paired;
+                            title: root.check-paired == 0 ? "还没和手机配对" : "已和手机配对";
+                            note: root.uses-lan && root.check-paired == 0 ? "只用局域网的话可以不管" : root.paired-note;
+                        }
+                        // 没配对：显示二维码，手机蒜鸟扫一下就发起蓝牙配对
+                        if root.check-paired == 0 && !root.uses-lan: VerticalLayout {
+                            alignment: center;
+                            GhostButton {
+                                small: true;
+                                text: "扫码配对";
+                                has-icon: true;
+                                icon: @image-url("../icons/qr.svg");
+                                clicked => {
+                                    root.lan-pair();
+                                }
+                            }
+                        }
+                    }
+                    CheckRow {
+                        state: -1;
+                        title: "手机上打开蒜鸟";
+                        note: root.uses-lan ? "两边都开着，就会自动连上" : "第一次要扫码配对或选这台电脑";
+                    }
+                    // 还没用局域网：放最后，提示也可以扫码
+                    if !root.uses-lan: LanCheck {
+                        phones: root.lan-phones;
+                        up: false;
+                        pair => {
+                            root.lan-pair();
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-top: 4px;
+                        alignment: start;
+                        Rectangle {
+                            height: 26px;
+                            width: trouble-text.preferred-width + 22px;
+                            border-radius: 7px;
+                            background: trouble-area.has-hover ? Theme.hover : transparent;
+                            HorizontalLayout {
+                                padding-left: 4px;
+                                spacing: 4px;
+                                Icon {
+                                    source: @image-url("../icons/help.svg");
+                                    size: 14px;
+                                    tint: Theme.fg2;
+                                }
+                                trouble-text := Text {
+                                    text: root.trouble ? "收起" : "连不上？";
+                                    color: Theme.fg2;
+                                    font-size: 12.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            trouble-area := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.trouble = !root.trouble;
+                                }
+                            }
+                        }
+                    }
+                    if root.trouble: VerticalLayout {
+                        padding-top: 6px;
+                        spacing: 4px;
+                        Muted {
+                            text: "· 电脑：打开蓝牙；没配对就点「扫码配对」让手机扫。";
+                        }
+                        Muted {
+                            text: "· 手机：点顶上的电脑名，切到这台电脑。";
+                        }
+                        Muted {
+                            text: "· 局域网：两边连同一个网络；还不行就重新扫码。";
+                        }
+                        Muted {
+                            text: "· 还不行：两边蓝牙关了再开，或退出蒜鸟再打开。";
+                        }
+                    }
+                }
+            }
+        }
+        // 按键映射表
+        Card {
+            VerticalLayout {
+                alignment: start;
+                CardHead {
+                    title: "按键映射";
+                    icon: @image-url("../icons/kbd.svg");
+                    VerticalLayout {
+                        alignment: center;
+                        Chip {
+                            tone: 1;
+                            text: "方案：" + root.profile-name;
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: root.page-count > 1 ? "所有页面 · 按今天用的次数排" : "按今天用的次数排";
+                        color: Theme.mut;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        min-width: 0px;
+                        horizontal-stretch: 0.001;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        GhostButton {
+                            small: true;
+                            text: "查看全部";
+                            clicked => {
+                                root.goto(3);
+                            }
+                        }
+                    }
+                }
+                TableHead { }
+                for row[i] in root.rows: KeyRow {
+                    data: row;
+                    max-today: root.max-today;
+                    last: i == root.rows.length - 1;
+                    clicked => {
+                        root.open-key(i);
+                    }
+                }
+                if root.rows.length == 0: Text {
+                    text: "布局里还没有按键。到「布局」里添加按键。";
+                    color: Theme.mut;
+                    font-size: 12.5px;
+                    horizontal-alignment: center;
+                    height: 64px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 16px;
+            // 手机布局（两列等宽：min / preferred 都是 0，宽度只按 stretch 平分，不被内容撑开）
+            Card {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                VerticalLayout {
+                    alignment: start;
+                    CardHead {
+                        title: "手机布局";
+                        icon: @image-url("../icons/grid.svg");
+                        VerticalLayout {
+                            alignment: center;
+                            Chip {
+                                text: root.columns + " 列 × " + root.grid-rows + " 行";
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            GhostButton {
+                                small: true;
+                                text: "编辑布局";
+                                clicked => {
+                                    root.goto(1);
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 16px;
+                        spacing: 18px;
+                        PhonePreview {
+                            width: 140px;
+                            height: 250px;
+                            modules: root.home-modules;
+                            columns: root.columns;
+                            rows: root.grid-rows;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            alignment: start;
+                            for info[i] in [
+                                { k: "第一页", v: root.home-page-name },
+                                { k: "这一页的模块", v: root.home-modules.length + " 个" },
+                                { k: "页数", v: root.page-count + " 页" },
+                                { k: "同步", v: root.sync-text },
+                            ]: Rectangle {
+                                height: 40px;
+                                if i > 0: Rectangle {
+                                    y: 0;
+                                    height: 1px;
+                                    background: Theme.line;
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: info.k;
+                                        color: Theme.mut;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: info.v;
+                                        color: i != 3 ? Theme.fg : root.sync-state == 1 ? Theme.tone-fg(4) : root.sync-state == 3 ? Theme.warn-fg : Theme.mut;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 最近动作
+            Card {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                VerticalLayout {
+                    alignment: start;
+                    CardHead {
+                        title: "最近动作";
+                        icon: @image-url("../icons/act.svg");
+                        VerticalLayout {
+                            alignment: center;
+                            Chip {
+                                dot: true;
+                                tone: root.connected ? 1 : 0;
+                                text: root.connected ? "实时" : "未连接";
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 8px;
+                        alignment: start;
+                        for item[i] in root.recent: FeedRow {
+                            item: item;
+                            first: i == 0;
+                        }
+                        if root.recent.length == 0: Text {
+                            text: "手机上的操作会显示在这里。";
+                            color: Theme.mut;
+                            font-size: 12.5px;
+                            height: 80px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

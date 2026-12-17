@@ -1,0 +1,1727 @@
+import { Icons, KeyOption, Keys, Lists, ModuleItem, Motion, OverviewRow, Theme } from "./types.slint";
+
+// ───────────────────────── 小部件 ─────────────────────────
+
+// 图标：宽度固定，在所在那一行里自动上下居中
+export component Icon inherits Rectangle {
+    in property <image> source;
+    in property <color> tint: Theme.fg;
+    in property <length> size: 16px;
+    width: root.size;
+    min-height: root.size;
+    Image {
+        width: root.size;
+        height: root.size;
+        source: root.source;
+        colorize: root.tint;
+        image-fit: contain;
+    }
+}
+
+// 左上角的品牌字「蒜鸟」：三层叠起来，字身跟着深浅色，蒜苗绿色，蛋固定蛋黄色（tools/logo/wordmark.py 生成）
+export component Wordmark inherits Rectangle {
+    // 一个字的大小（字号）
+    in property <length> em: 25px;
+    width: root.em * 1.955;
+    height: root.em * 1.162;
+    Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("../../assets/wordmark.svg");
+        colorize: Theme.fg;
+    }
+    Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("../../assets/wordmark-sprouts.svg");
+        colorize: Theme.dark ? #bef264 : #6db81f;
+    }
+    Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("../../assets/wordmark-egg.svg");
+    }
+}
+
+// 黑色主按钮
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> icon-after: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 36px;
+    border-radius: 10px;
+    background: area.pressed ? Theme.ink.with-alpha(0.78) : area.has-hover && root.enabled ? Theme.ink.with-alpha(0.88) : Theme.ink;
+    opacity: root.enabled ? 1 : 0.35;
+    animate background { duration: 150ms; }
+    HorizontalLayout {
+        padding-left: root.text == "" ? 10px : 14px;
+        padding-right: root.text == "" ? 10px : 14px;
+        spacing: 7px;
+        alignment: center;
+        if root.has-icon && !root.icon-after: Icon {
+            source: root.icon;
+            tint: Theme.ink-fg;
+            size: 15px;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: Theme.ink-fg;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        if root.has-icon && root.icon-after: Icon {
+            source: root.icon;
+            tint: Theme.ink-fg;
+            size: 15px;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 白底细边框按钮
+export component GhostButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> icon-after: false;
+    in property <bool> small: false;
+    in property <bool> enabled: true;
+    in property <color> text-color: Theme.fg;
+    callback clicked();
+    height: root.small ? 30px : 36px;
+    border-radius: root.small ? 8px : 10px;
+    border-width: 1px;
+    border-color: Theme.line2;
+    background: !root.enabled ? Theme.win : area.pressed ? Theme.line : area.has-hover ? Theme.hover : Theme.win;
+    opacity: root.enabled ? 1 : 0.45;
+    animate background { duration: 150ms; }
+    HorizontalLayout {
+        padding-left: root.text == "" ? 8px : root.small ? 10px : 13px;
+        padding-right: root.text == "" ? 8px : root.small ? 10px : 13px;
+        spacing: 7px;
+        alignment: center;
+        if root.has-icon && !root.icon-after: Icon {
+            source: root.icon;
+            tint: root.text-color;
+            size: 15px;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.text-color;
+            font-size: root.small ? 12.5px : 13px;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+        if root.has-icon && root.icon-after: Icon {
+            source: root.icon;
+            tint: root.text-color;
+            size: 15px;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 只有图标的小按钮（动作行里的上移、下移、删除）
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.mut;
+    callback clicked();
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: root.enabled && area.has-hover ? Theme.hover : transparent;
+    // 用不了的时候淡一点，但还看得清
+    opacity: root.enabled ? 1 : 0.42;
+    animate background { duration: 150ms; }
+    Icon {
+        source: root.icon;
+        tint: root.enabled && area.has-hover ? Theme.fg : root.tint;
+        size: 16px;
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 窗口按钮（最小化、最大化、关闭）：系统的标题栏去掉了，换成和顶栏别的按钮一个样子。
+// 整格（顶栏那么高）都能点，只在中间画一块
+export component TitleButton inherits Rectangle {
+    in property <image> icon;
+    // 关闭按钮：悬停时变红
+    in property <bool> danger: false;
+    // 窗口不在前台时图标淡一点（和系统的标题栏一样）
+    in property <bool> active: true;
+    // 最大化按钮的悬停、按下由程序给（这个按钮上的鼠标消息不经过界面）
+    in property <bool> outside-hover: false;
+    in property <bool> outside-pressed: false;
+    // 这一格比按钮宽出来多少：关闭按钮那格一直伸到窗口右边，最大化时鼠标甩到屏幕右上角也点得到
+    in property <length> extra-right: 0px;
+    // 安装界面正在装的时候关闭按钮点不了
+    in property <bool> enabled: true;
+    callback clicked();
+    property <bool> hovered: root.enabled && (area.has-hover || root.outside-hover);
+    property <bool> down: root.enabled && (area.pressed || root.outside-pressed);
+    width: 34px + root.extra-right;
+    Rectangle {
+        x: 1px;
+        width: 32px;
+        height: 32px;
+        border-radius: 8px;
+        background: !root.hovered ? transparent : root.danger ? (root.down ? #b91c1c : #dc2626) : root.down ? Theme.line : Theme.hover;
+        animate background { duration: 150ms; }
+        Icon {
+            source: root.icon;
+            tint: root.hovered && root.danger ? #ffffff : root.hovered ? Theme.fg : root.active ? Theme.fg2 : Theme.mut;
+            size: 16px;
+            opacity: root.enabled ? 1 : 0.35;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 彩色小标签
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0;
+    in property <bool> dot: false;
+    horizontal-stretch: 0;
+    height: 22px;
+    border-radius: 7px;
+    background: Theme.tone-bg(root.tone);
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 5px;
+        alignment: center;
+        if root.dot: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.tone-fg(root.tone);
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.tone-fg(root.tone);
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// 键名样式的小块（Enter、Ctrl+Backspace…）
+export component KeyCap inherits Rectangle {
+    in property <string> text;
+    height: 24px;
+    border-radius: 7px;
+    border-width: root.text == "—" ? 0px : 1px;
+    border-color: Theme.line2;
+    background: root.text == "—" ? transparent : Theme.soft;
+    HorizontalLayout {
+        padding-left: root.text == "—" ? 0px : 8px;
+        padding-right: root.text == "—" ? 0px : 8px;
+        Text {
+            text: root.text;
+            color: root.text == "—" ? Theme.line2 : Theme.fg;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// 按键的彩色图标块：图标按动作挑（回车、删除、方向键……），没有合适图标的写两三个字（Esc、^C、F5）
+export component KeyTile inherits Rectangle {
+    // button / touchpad / voice / voiceButton
+    in property <string> kind: "button";
+    in property <string> icon;
+    in property <string> glyph;
+    in property <int> tone: 0;
+    in property <length> size: 32px;
+    property <int> shade: root.kind == "voiceButton" ? 1 : root.kind == "button" ? root.tone : 0;
+    width: root.size;
+    height: root.size;
+    border-radius: root.size * 0.28;
+    background: Theme.tone-bg(root.shade);
+    if root.kind != "button" || root.glyph == "": Icon {
+        source: root.kind == "touchpad" ? @image-url("../icons/pad.svg") : root.kind == "voiceButton" ? @image-url("../icons/mic.svg") : root.kind == "voice" ? @image-url("../icons/text.svg") : Icons.get(root.icon);
+        tint: Theme.tone-fg(root.shade);
+        size: root.size * 0.5;
+    }
+    if root.kind == "button" && root.glyph != "": Text {
+        width: root.size;
+        height: root.size;
+        text: root.glyph;
+        color: Theme.tone-fg(root.shade);
+        font-size: root.glyph.character-count > 2 ? root.size * 0.32 : root.size * 0.38;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component Card inherits Rectangle {
+    background: Theme.win;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.line;
+}
+
+// 卡片标题行：图标 + 标题，后面接调用方放的东西
+export component CardHead inherits HorizontalLayout {
+    in property <string> title;
+    in property <image> icon;
+    padding-left: 16px;
+    padding-right: 16px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    spacing: 10px;
+    min-height: 58px;
+    Icon {
+        source: root.icon;
+        size: 17px;
+    }
+    Text {
+        text: root.title;
+        color: Theme.fg;
+        font-size: 15.5px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    @children
+}
+
+// 会折行的说明文字。Slint 1.18 在布局里按「一行排得下」算折行文字的高度，窄的时候会和下面的东西叠在一起；
+// 直接读 preferred-height 时是按现在的实际宽度折行算的，所以高度绑到它上面，行数变了布局跟着变
+export component Muted inherits Text {
+    min-width: 0px;
+    color: Theme.mut;
+    font-size: 12.5px;
+    wrap: word-wrap;
+    height: self.preferred-height;
+}
+
+// 同上，普通颜色的折行文字
+export component WrapText inherits Text {
+    min-width: 0px;
+    color: Theme.fg2;
+    font-size: 13px;
+    wrap: word-wrap;
+    height: self.preferred-height;
+}
+
+// 开关：圆钮顺滑地滑过去
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    callback toggled();
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Theme.ink : Theme.line2;
+    animate background { duration: 220ms; }
+    Rectangle {
+        x: root.checked ? 18px : 2px;
+        y: 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: root.checked ? Theme.ink-fg : #ffffff;
+        animate x { duration: Motion.normal; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        animate background { duration: 220ms; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+// 分段选择（受控）：自己不改选中的是哪段，点了只报告 picked，由数据决定 current（列表复用、切换按键时不会错位）。
+// 下标 >= disabled-from 的几段置灰，点了报告 blocked（说明为什么用不了）
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    in property <length> segment-width: 64px;
+    in property <int> disabled-from: 99;
+    callback picked(int);
+    callback blocked(int);
+    width: root.options.length * root.segment-width + 6px;
+    height: 34px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.soft;
+    Rectangle {
+        x: 3px + root.current * root.segment-width;
+        y: 3px;
+        width: root.segment-width;
+        height: root.height - 6px;
+        border-radius: 8px;
+        background: Theme.win;
+        border-width: 1px;
+        border-color: Theme.line2;
+        animate x { duration: Motion.normal; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    }
+    for option[i] in root.options: Rectangle {
+        x: 3px + i * root.segment-width;
+        y: 3px;
+        width: root.segment-width;
+        height: root.height - 6px;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: option;
+            color: i >= root.disabled-from ? Theme.line2 : i == root.current ? Theme.fg : Theme.mut;
+            font-size: 12.5px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            animate color { duration: 200ms; }
+        }
+        TouchArea {
+            mouse-cursor: i < root.disabled-from ? MouseCursor.pointer : MouseCursor.not-allowed;
+            clicked => {
+                if (i >= root.disabled-from) {
+                    root.blocked(i);
+                } else if (i != root.current) {
+                    root.picked(i);
+                }
+            }
+        }
+    }
+}
+
+// 加减按钮夹着一个数
+export component Stepper inherits Rectangle {
+    in property <string> text;
+    in property <length> text-width: 72px;
+    callback minus();
+    callback plus();
+    width: root.text-width + 56px;
+    height: 32px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: Theme.line2;
+    background: Theme.win;
+    for b[i] in [{ sign: "−", left: true }, { sign: "+", left: false }]: Rectangle {
+        x: b.left ? 1px : parent.width - 29px;
+        y: 1px;
+        width: 28px;
+        height: parent.height - 2px;
+        border-radius: 8px;
+        background: area.has-hover ? Theme.hover : transparent;
+        animate background { duration: 150ms; }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: b.sign;
+            color: Theme.fg2;
+            font-size: 15px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        area := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                if (b.left) {
+                    root.minus();
+                } else {
+                    root.plus();
+                }
+            }
+        }
+    }
+    Text {
+        x: 28px;
+        width: parent.width - 56px;
+        height: parent.height;
+        text: root.text;
+        color: Theme.fg;
+        font-size: 12.5px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// 数字框：两边加减，中间可以直接输入（按回车或换到别的输入框时生效）
+export component NumberField inherits Rectangle {
+    // 数字前面的小字：左、上、宽、高
+    in property <string> prefix;
+    in property <float> value;
+    callback minus();
+    callback plus();
+    callback typed(float);
+    width: 116px;
+    height: 32px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.ink : Theme.line2;
+    background: Theme.win;
+    animate border-color { duration: 150ms; }
+    // 先把框里还原成当前值再交出去：收下了 value 会变、框里跟着变；放不下就停在原来的值
+    function commit() {
+        if (input.text.is-float() && input.text.to-float() != root.value) {
+            root.typed(input.text.to-float());
+        }
+        input.text = root.value;
+    }
+    changed value => {
+        input.text = root.value;
+    }
+    for b[i] in [{ sign: "−", left: true }, { sign: "+", left: false }]: Rectangle {
+        x: b.left ? 1px : parent.width - 29px;
+        y: 1px;
+        width: 28px;
+        height: parent.height - 2px;
+        border-radius: 8px;
+        background: area.has-hover ? Theme.hover : transparent;
+        animate background { duration: 150ms; }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: b.sign;
+            color: Theme.fg2;
+            font-size: 15px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        area := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                if (b.left) {
+                    root.minus();
+                } else {
+                    root.plus();
+                }
+            }
+        }
+    }
+    Text {
+        x: 32px;
+        height: parent.height;
+        text: root.prefix;
+        color: Theme.mut;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    input := TextInput {
+        x: 48px;
+        width: parent.width - 80px;
+        height: parent.height;
+        text: root.value;
+        color: Theme.fg;
+        font-size: 12.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        single-line: true;
+        input-type: decimal;
+        selection-background-color: Theme.lime;
+        selection-foreground-color: Theme.lime-fg;
+        accepted => {
+            root.commit();
+        }
+        changed has-focus => {
+            if (!self.has-focus) {
+                root.commit();
+            }
+        }
+    }
+}
+
+// 滑块：黑色进度 + 白色圆钮
+export component SliderBar inherits Rectangle {
+    in-out property <float> value;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    callback changed();
+    width: 160px;
+    height: 22px;
+    property <float> t: Math.max(0, Math.min(1, (root.value - root.minimum) / (root.maximum - root.minimum)));
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.line2;
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height - 4px) / 2;
+        width: root.t * (root.width - 16px) + 8px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.ink;
+    }
+    Rectangle {
+        x: root.t * (root.width - 16px);
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: Theme.win;
+        border-width: 1.5px;
+        border-color: Theme.ink;
+    }
+    function set-from(x: length) {
+        root.value = root.minimum + Math.max(0, Math.min(1, (x - 8px) / (root.width - 16px))) * (root.maximum - root.minimum);
+        root.changed();
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) {
+                root.set-from(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.set-from(self.mouse-x);
+            }
+        }
+    }
+}
+
+// 单行输入框：聚焦时边框变黑
+export component Field inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> text;
+    callback edited(string);
+    height: 34px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.ink : Theme.line2;
+    background: Theme.win;
+    clip: true;
+    animate border-color { duration: 150ms; }
+    if root.text == "": Text {
+        x: 11px;
+        width: parent.width - 22px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.mut;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 11px;
+        width: parent.width - 22px;
+        height: parent.height;
+        text <=> root.text;
+        color: Theme.fg;
+        font-size: 13px;
+        vertical-alignment: center;
+        single-line: true;
+        selection-background-color: Theme.lime;
+        selection-foreground-color: Theme.lime-fg;
+        edited => {
+            root.edited(self.text);
+        }
+    }
+}
+
+// 下拉选择（受控）：点开在下面弹出列表，项多时可以滚动（底下有渐隐提示还有更多）。
+// 选了只报告 selected，current-index 由数据决定
+export component Select inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index;
+    in property <length> popup-min-width: 160px;
+    in property <length> popup-max-height: 420px;
+    callback selected(int);
+    height: 34px;
+    min-width: 80px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: area.has-hover ? Theme.mut : Theme.line2;
+    background: Theme.win;
+    animate border-color { duration: 150ms; }
+    Text {
+        x: 11px;
+        width: parent.width - 36px;
+        height: parent.height;
+        text: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
+        color: Theme.fg;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Icon {
+        x: parent.width - 26px;
+        size: 14px;
+        source: @image-url("../icons/chev.svg");
+        tint: Theme.mut;
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            popup.show();
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: Math.max(root.width, root.popup-min-width);
+        height: Math.min(root.model.length * 32px + 10px, root.popup-max-height);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            property <bool> shown: false;
+            init => {
+                self.shown = true;
+            }
+            opacity: self.shown ? 1 : 0;
+            y: self.shown ? 0px : -4px;
+            animate opacity, y { duration: Motion.quick; easing: ease-out; }
+            background: Theme.win;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.line2;
+            list := Flickable {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                content-height: root.model.length * 32px + 8px;
+                for item[i] in root.model: Rectangle {
+                    x: 4px;
+                    y: 4px + i * 32px;
+                    width: parent.width - 8px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: option.has-hover ? Theme.hover : i == root.current-index ? Theme.soft : transparent;
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text: item;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        font-weight: i == root.current-index ? 600 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    option := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.selected(i);
+                            popup.close();
+                        }
+                    }
+                }
+            }
+            // 下面还有没露出来的项：底部渐隐
+            if list.content-height + list.content-y > list.height + 4px: Rectangle {
+                x: 1px;
+                y: parent.height - 30px;
+                width: parent.width - 2px;
+                height: 29px;
+                border-radius: 9px;
+                background: @linear-gradient(180deg, Theme.win.with-alpha(0) 0%, Theme.win 85%);
+                Icon {
+                    x: (parent.width - 14px) / 2;
+                    y: 12px;
+                    source: @image-url("../icons/chev.svg");
+                    tint: Theme.mut;
+                    size: 14px;
+                }
+            }
+        }
+    }
+}
+
+// 按键下拉框：分组列出（常用、修饰键、标点、媒体、字母数字、功能键），分组标题不能选。
+// 上面有搜索框：输入名字或按键名筛选。current-row 是选中的按键在列表里第几行（打开时滚到它附近）。
+// 还没选按键（invalid）时边框标红、写「请选择按键」
+export component KeyPicker inherits Rectangle {
+    in property <[KeyOption]> model;
+    in property <string> shown;
+    in property <int> current-row: -1;
+    in property <bool> invalid;
+    callback selected(int);
+    height: 34px;
+    min-width: 80px;
+    border-radius: 9px;
+    border-width: root.invalid ? 1.5px : 1px;
+    border-color: root.invalid ? Theme.red : area.has-hover ? Theme.mut : Theme.line2;
+    background: Theme.win;
+    animate border-color { duration: 150ms; }
+    Text {
+        x: 11px;
+        width: parent.width - 36px;
+        height: parent.height;
+        text: root.shown == "" ? "请选择按键" : root.shown;
+        color: root.shown == "" ? Theme.red : Theme.fg;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Icon {
+        x: parent.width - 26px;
+        size: 14px;
+        source: @image-url("../icons/chev.svg");
+        tint: Theme.mut;
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            popup.show();
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: Math.max(root.width, 240px);
+        height: 360px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        box := Rectangle {
+            property <bool> shown: false;
+            property <string> query;
+            property <[KeyOption]> rows: self.query == "" ? root.model : Lists.filter-keys(self.query);
+            init => {
+                self.shown = true;
+                search.focus();
+            }
+            opacity: self.shown ? 1 : 0;
+            y: self.shown ? 0px : -4px;
+            animate opacity, y { duration: Motion.quick; easing: ease-out; }
+            background: Theme.win;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.line2;
+            // 搜索框
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: parent.width - 12px;
+                height: 32px;
+                border-radius: 8px;
+                background: Theme.soft;
+                border-width: 1px;
+                border-color: search.has-focus ? Theme.mut : Theme.line;
+                Icon {
+                    x: 9px;
+                    size: 14px;
+                    source: @image-url("../icons/search.svg");
+                    tint: Theme.mut;
+                }
+                if box.query == "": Text {
+                    x: 30px;
+                    width: parent.width - 40px;
+                    height: parent.height;
+                    text: "搜索：回车、Esc、F5、Ctrl……";
+                    color: Theme.mut;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                search := TextInput {
+                    x: 30px;
+                    width: parent.width - 40px;
+                    height: parent.height;
+                    color: Theme.fg;
+                    font-size: 12.5px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    selection-background-color: Theme.lime;
+                    selection-foreground-color: Theme.lime-fg;
+                    edited => {
+                        box.query = self.text;
+                    }
+                    // 回车：选第一个搜到的按键
+                    accepted => {
+                        if (box.rows.length > 0 && !box.rows[0].header) {
+                            root.selected(box.rows[0].key);
+                            popup.close();
+                        } else if (box.rows.length > 1 && !box.rows[1].header) {
+                            root.selected(box.rows[1].key);
+                            popup.close();
+                        }
+                    }
+                }
+            }
+            list := Flickable {
+                x: 1px;
+                y: 44px;
+                width: parent.width - 2px;
+                height: parent.height - 45px;
+                content-height: box.rows.length * 30px + 8px;
+                // 打开时让选中的那一项落在中间附近（搜索时从头看）
+                content-y: box.query != "" ? 0px : -Math.max(0px, Math.min(root.model.length * 30px + 8px - self.height, root.current-row * 30px - 120px));
+                for option[i] in box.rows: Rectangle {
+                    x: 4px;
+                    y: 4px + i * 30px;
+                    width: parent.width - 8px;
+                    height: 30px;
+                    border-radius: 7px;
+                    background: option.header ? transparent : pick.has-hover ? Theme.hover : option.text == root.shown ? Theme.soft : transparent;
+                    Text {
+                        x: option.header ? 8px : 12px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text: option.text;
+                        color: option.header ? Theme.mut : Theme.fg;
+                        font-size: option.header ? 11.5px : 13px;
+                        font-weight: option.header ? 600 : option.text == root.shown ? 600 : 400;
+                        vertical-alignment: option.header ? bottom : center;
+                        overflow: elide;
+                    }
+                    pick := TouchArea {
+                        enabled: !option.header;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.selected(option.key);
+                            popup.close();
+                        }
+                    }
+                }
+                if box.rows.length == 0: Text {
+                    y: 16px;
+                    width: parent.width;
+                    text: "没有这个按键";
+                    color: Theme.mut;
+                    font-size: 12.5px;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// 设置里的一行：左边名字和说明，右边控件。说明折行时行高跟着变（见 Muted）
+export component SettingRow inherits Rectangle {
+    in property <string> label;
+    in property <string> note;
+    // 这一行现在用不上（比如布局里没有语音输入框）：淡一点
+    in property <bool> dim: false;
+    // 卡片里的第一行（上面没有卡片标题）：不画分隔线，卡片自己有边框
+    in property <bool> first: false;
+    min-height: 54px;
+    Rectangle {
+        height: 1px;
+        y: 0;
+        background: Theme.line;
+        visible: !root.first;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            opacity: root.dim ? 0.5 : 1;
+            Text {
+                text: root.label;
+                color: Theme.fg;
+                font-size: 13px;
+                font-weight: 500;
+                overflow: elide;
+            }
+            // 说明只占一行，放不下就省略：Slint 1.18 在滚动区里改窗口宽度后，折行文字的高度不跟着重算，会盖到下一行
+            if root.note != "": Text {
+                text: root.note;
+                color: Theme.mut;
+                font-size: 11.5px;
+                overflow: elide;
+            }
+        }
+        @children
+    }
+}
+
+// 设置卡片里的小标题（把同一类的几行分成一组）
+export component GroupLabel inherits Rectangle {
+    in property <string> text;
+    in property <string> note;
+    height: 34px;
+    Rectangle {
+        height: 1px;
+        y: 0;
+        background: Theme.line;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 10px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            color: Theme.mut;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.note;
+            color: Theme.mut;
+            font-size: 11.5px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// 进页面时淡入
+export component Page inherits Rectangle {
+    property <bool> shown: false;
+    opacity: root.shown ? 1 : 0;
+    animate opacity { duration: 220ms; easing: ease-out; }
+    init => {
+        root.shown = true;
+    }
+}
+
+// 页面标题：上面一行小字，下面大标题，右边放按钮
+export component PageHead inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> note;
+    spacing: 16px;
+    padding-bottom: 2px;
+    VerticalLayout {
+        spacing: 4px;
+        alignment: end;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        Muted {
+            text: root.note;
+            font-size: 13px;
+        }
+        Text {
+            text: root.title;
+            color: Theme.fg;
+            font-size: 32px;
+            font-weight: 600;
+            letter-spacing: -0.6px;
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        @children
+    }
+}
+
+// ───────────────────────── 手机缩略图 ─────────────────────────
+
+export component PhonePreview inherits Rectangle {
+    in property <[ModuleItem]> modules;
+    in property <int> columns: 4;
+    in property <int> rows: 8;
+    in property <length> pad: 8px;
+    in property <length> gap: 2px;
+    background: Theme.phone-bg;
+    border-radius: 24px;
+    border-width: 1px;
+    border-color: Theme.phone-line;
+    property <length> cw: (root.width - 2 * root.pad) / Math.max(1, root.columns);
+    property <length> ch: (root.height - 2 * root.pad) / Math.max(1, root.rows);
+    for m in root.modules: Rectangle {
+        x: root.pad + m.x * root.cw + root.gap;
+        y: root.pad + m.y * root.ch + root.gap;
+        width: m.w * root.cw - 2 * root.gap;
+        height: m.h * root.ch - 2 * root.gap;
+        border-radius: 7px;
+        background: Theme.phone-tile;
+        border-width: 1px;
+        border-color: Theme.phone-line;
+        if m.kind == "touchpad": Text {
+            x: 6px;
+            y: 4px;
+            text: "触控板";
+            color: Theme.phone-mut;
+            font-size: 8px;
+        }
+        if m.kind == "voiceButton" || m.kind == "voice": VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                alignment: center;
+                Icon {
+                    source: m.kind == "voice" ? @image-url("../icons/text.svg") : @image-url("../icons/mic.svg");
+                    tint: Theme.phone-fg;
+                    size: 11px;
+                }
+            }
+            Text {
+                text: m.kind == "voice" ? "输入框" : "语音";
+                color: Theme.phone-fg;
+                font-size: 8px;
+                horizontal-alignment: center;
+            }
+        }
+        if m.kind == "button" && Keys.drawn(m.label): Icon {
+            source: Keys.icon(m.label);
+            tint: Theme.phone-fg;
+            size: 11px;
+        }
+        if m.kind == "button" && !Keys.drawn(m.label): Text {
+            width: parent.width - 4px;
+            height: parent.height;
+            text: m.label;
+            color: Theme.phone-fg;
+            font-size: 8.5px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// ───────────────────────── 表格行 ─────────────────────────
+
+// 按键映射表的一行：按键、三种按法、今天按了几次（最常用的带个点）、按住时，点了去映射页
+export component KeyRow inherits Rectangle {
+    in property <OverviewRow> data;
+    in property <int> max-today;
+    in property <bool> last;
+    callback clicked();
+    property <bool> top: root.data.today > 0 && root.data.today == root.max-today;
+    height: 52px;
+    Rectangle {
+        x: 6px;
+        y: 3px;
+        width: parent.width - 12px;
+        height: parent.height - 6px;
+        border-radius: 9px;
+        background: area.has-hover ? Theme.soft : transparent;
+        animate background { duration: 150ms; }
+    }
+    if !root.last: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 12px;
+        HorizontalLayout {
+            horizontal-stretch: 1.3;
+            min-width: 0px;
+            preferred-width: 0px;
+            spacing: 11px;
+            VerticalLayout {
+                alignment: center;
+                KeyTile {
+                    icon: root.data.icon;
+                    glyph: root.data.glyph;
+                    tone: root.data.tone;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.data.label;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+            }
+        }
+        // 连发、直通的按键：双击、长按的动作还留着，但不生效，淡一点
+        for cell[ci] in [root.data.click, root.data.double, root.data.long]: HorizontalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                KeyCap {
+                    text: cell;
+                    opacity: (root.data.hold == 2 || root.data.hold == 3) && ci > 0 ? 0.35 : 1;
+                }
+            }
+        }
+        HorizontalLayout {
+            width: 118px;
+            spacing: 8px;
+            alignment: start;
+            Text {
+                width: 30px;
+                text: root.data.today;
+                color: root.data.today > 0 ? Theme.fg : Theme.mut;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-alignment: right;
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 64px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.line;
+                    Rectangle {
+                        x: 0;
+                        width: root.max-today > 0 ? parent.width * root.data.today / root.max-today : 0px;
+                        height: parent.height;
+                        border-radius: 2px;
+                        background: root.top ? Theme.lime-dot : Theme.ink;
+                        animate width { duration: 500ms; easing: ease-out; }
+                    }
+                }
+            }
+        }
+        // 按住时：只说配置，不掺用量
+        HorizontalLayout {
+            width: 84px;
+            alignment: start;
+            VerticalLayout {
+                alignment: center;
+                Chip {
+                    text: root.data.hold-name;
+                    tone: root.data.hold >= 2 ? 3 : 0;
+                }
+            }
+        }
+        VerticalLayout {
+            width: 20px;
+            alignment: center;
+            Icon {
+                source: @image-url("../icons/chev-right.svg");
+                tint: area.has-hover ? Theme.fg : Theme.mut;
+                size: 15px;
+            }
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component TableHead inherits Rectangle {
+    height: 36px;
+    background: Theme.soft;
+    Rectangle {
+        y: 0;
+        height: 1px;
+        background: Theme.line;
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1.3;
+            min-width: 0px;
+            preferred-width: 0px;
+            text: "按键";
+            color: Theme.mut;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        for title in ["单击", "双击", "长按"]: Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            text: title;
+            color: Theme.mut;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 118px;
+            text: "今天按了";
+            color: Theme.mut;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 84px;
+            text: "按住时";
+            color: Theme.mut;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            width: 20px;
+        }
+    }
+}
+
+// 连接自检的一项：打勾（好了）、警告（有问题）、空圈（还不知道）
+export component CheckRow inherits HorizontalLayout {
+    // 1 好了、0 有问题、-1 不知道
+    in property <int> state;
+    in property <string> title;
+    in property <string> note;
+    spacing: 10px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+    VerticalLayout {
+        alignment: start;
+        padding-top: 1px;
+        Rectangle {
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: root.state == 1 ? Theme.lime : root.state == 0 ? Theme.warn-bg : transparent;
+            border-width: root.state < 0 ? 1.5px : 0px;
+            border-color: Theme.line2;
+            if root.state >= 0: Icon {
+                x: 3px;
+                size: 14px;
+                source: root.state == 1 ? @image-url("../icons/check.svg") : @image-url("../icons/warn.svg");
+                tint: root.state == 1 ? Theme.lime-fg : Theme.warn-fg;
+            }
+        }
+    }
+    VerticalLayout {
+        spacing: 2px;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        Text {
+            text: root.title;
+            color: Theme.fg;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        if root.note != "": Muted {
+            text: root.note;
+            font-size: 12px;
+        }
+    }
+}
+
+// ───────────────────────── 映射 ─────────────────────────
+
+// 受控的开关：自己不改状态，点了只报告想要的新状态（列表里的行会被复用，不能让开关自己记状态）
+export component Switch inherits Rectangle {
+    in property <bool> checked;
+    out property <bool> hovered: switch-area.has-hover;
+    callback toggled(bool);
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Theme.ink : Theme.line2;
+    animate background { duration: 220ms; }
+    Rectangle {
+        x: root.checked ? 18px : 2px;
+        y: 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: root.checked ? Theme.ink-fg : #ffffff;
+        animate x { duration: Motion.normal; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        animate background { duration: 220ms; }
+    }
+    switch-area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// 带下拉菜单的小按钮：点开列出分组的选项（分组标题不能点），选了报告选项的 key
+export component MenuButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <[KeyOption]> model;
+    in property <length> popup-width: 260px;
+    in property <length> popup-height: 360px;
+    callback selected(int);
+    height: 28px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: area.has-hover ? Theme.mut : Theme.line2;
+    background: area.has-hover ? Theme.soft : Theme.win;
+    animate background, border-color { duration: 150ms; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 5px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                tint: Theme.fg2;
+                size: 14px;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.fg2;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: @image-url("../icons/chev.svg");
+                tint: Theme.mut;
+                size: 12px;
+            }
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            popup.show();
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.popup-width;
+        height: Math.min(root.popup-height, root.model.length * 30px + 10px);
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            property <bool> shown: false;
+            init => {
+                self.shown = true;
+            }
+            opacity: self.shown ? 1 : 0;
+            y: self.shown ? 0px : -4px;
+            animate opacity, y { duration: Motion.quick; easing: ease-out; }
+            background: Theme.win;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.line2;
+            Flickable {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                content-height: root.model.length * 30px + 8px;
+                for option[i] in root.model: Rectangle {
+                    x: 4px;
+                    y: 4px + i * 30px;
+                    width: parent.width - 8px;
+                    height: 30px;
+                    border-radius: 7px;
+                    background: option.header ? transparent : pick.has-hover ? Theme.hover : transparent;
+                    // 分组之间画一条细线隔开（第一组不画）
+                    if option.header && i > 0: Rectangle {
+                        x: 4px;
+                        y: 6px;
+                        width: parent.width - 8px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+                    Text {
+                        x: option.header ? 8px : 12px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        text: option.text;
+                        color: option.header ? Theme.mut : Theme.fg;
+                        font-size: option.header ? 11.5px : 13px;
+                        font-weight: option.header ? 600 : 400;
+                        vertical-alignment: option.header ? bottom : center;
+                        overflow: elide;
+                    }
+                    pick := TouchArea {
+                        enabled: !option.header;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.selected(option.key);
+                            popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 小按钮：图标 + 字（映射页工具条用）
+export component ToolButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 28px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: area.has-hover && root.enabled ? Theme.mut : Theme.line2;
+    background: area.has-hover && root.enabled ? Theme.soft : Theme.win;
+    opacity: root.enabled ? 1 : 0.45;
+    animate background, border-color { duration: 150ms; }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                tint: Theme.fg2;
+                size: 14px;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.fg2;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 进度条：青柠色的一段顺滑地变长（下载更新、安装）
+export component ProgressBar inherits Rectangle {
+    in property <float> value;
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.line;
+    Rectangle {
+        x: 0;
+        width: root.value <= 0 ? 0px : Math.max(parent.height, Math.min(1, root.value) * parent.width);
+        border-radius: 4px;
+        background: Theme.lime-dot;
+        animate width { duration: 260ms; easing: ease-out; }
+    }
+}
+
+// 红色按钮（卸载）：和确认框里删东西的按钮一个样子
+export component DangerButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: 36px;
+    min-width: 96px;
+    border-radius: 10px;
+    background: area.pressed ? Theme.red.darker(0.2) : area.has-hover && root.enabled ? Theme.red.darker(0.1) : Theme.red;
+    opacity: root.enabled ? 1 : 0.35;
+    animate background { duration: 150ms; }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        Text {
+            text: root.text;
+            color: #ffffff;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 盖住整个窗口的对话框底板：深色半透明背景，中间一张卡片，出现时淡入、轻轻上移。
+// Esc 关掉（dismiss）；dismissable 的（不会丢东西的）点遮罩也能关
+export component DialogCard inherits Rectangle {
+    in property <length> card-width: 520px;
+    in property <length> card-height: 280px;
+    in property <bool> dismissable: true;
+    // 里面有输入框自己要焦点的（起名字）设成 false；按键照样先经过这里（Esc 关）
+    in property <bool> focus-self: true;
+    callback dismiss();
+    property <bool> shown: false;
+    background: (Theme.dark ? #000000b0 : #14141460).with-alpha(self.shown ? (Theme.dark ? 0.69 : 0.38) : 0);
+    animate background { duration: 160ms; easing: ease-out; }
+    init => {
+        self.shown = true;
+        if (root.focus-self) {
+            keys.focus();
+        }
+    }
+    keys := FocusScope {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            mouse-cursor: root.dismissable ? MouseCursor.pointer : MouseCursor.default;
+            clicked => {
+                if (root.dismissable) {
+                    root.dismiss();
+                }
+            }
+        }
+        card := Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2 + (root.shown ? 0px : 10px);
+            width: Math.min(root.card-width, parent.width - 60px);
+            height: Math.min(root.card-height, parent.height - 60px);
+            opacity: root.shown ? 1 : 0;
+            animate opacity, y { duration: 160ms; easing: ease-out; }
+            background: Theme.win;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: Theme.line2;
+            clip: true;
+            // 点在卡片空白处不算点遮罩
+            TouchArea { }
+            @children
+        }
+    }
+}
+
+// ───────────────────────── 侧边栏 ─────────────────────────
+
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <string> badge;
+    in property <bool> badge-lime: false;
+    in property <bool> selected;
+    callback clicked();
+    height: 36px;
+    border-radius: 10px;
+    background: !root.selected && area.has-hover ? Theme.hover : transparent;
+    animate background { duration: 150ms; }
+    Icon {
+        x: 10px;
+        size: 17px;
+        source: root.icon;
+        tint: root.selected ? Theme.ink-fg : Theme.fg2;
+        animate tint { duration: 250ms; }
+    }
+    Text {
+        x: 37px;
+        height: parent.height;
+        text: root.text;
+        color: root.selected ? Theme.ink-fg : Theme.fg2;
+        font-size: 13.5px;
+        vertical-alignment: center;
+        animate color { duration: 250ms; }
+    }
+    if root.badge != "": Rectangle {
+        x: parent.width - self.width - 8px;
+        y: (parent.height - 20px) / 2;
+        height: 20px;
+        width: Math.max(20px, badge-text.preferred-width + 12px);
+        border-radius: 6px;
+        background: root.selected ? (Theme.dark ? #00000022 : #ffffff33) : root.badge-lime ? Theme.lime : Theme.tone-bg(0);
+        badge-text := Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.badge;
+            color: root.selected ? Theme.ink-fg : root.badge-lime ? Theme.lime-fg : Theme.tone-fg(0);
+            font-size: 11px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 一组导航：黑色选中块顺滑地滑到点中的那一项；选中的不在这组时选中块淡出
+export component NavGroup inherits Rectangle {
+    in property <[{ text: string, icon: image, badge: string, lime: bool }]> items;
+    in property <int> first;
+    in-out property <int> nav;
+    property <bool> here: root.nav >= root.first && root.nav < root.first + root.items.length;
+    height: root.items.length * 38px - 2px;
+    Rectangle {
+        y: Math.max(0, Math.min(root.items.length - 1, root.nav - root.first)) * 38px;
+        height: 36px;
+        border-radius: 10px;
+        background: Theme.ink;
+        opacity: root.here ? 1 : 0;
+        animate y { duration: Motion.normal; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        animate opacity { duration: 180ms; }
+    }
+    for it[i] in root.items: NavItem {
+        y: i * 38px;
+        width: root.width;
+        text: it.text;
+        icon: it.icon;
+        badge: it.badge;
+        badge-lime: it.lime;
+        selected: root.nav == root.first + i;
+        clicked => {
+            root.nav = root.first + i;
+        }
+    }
+}
+
+// 手机信息浮层里的一行
+export component InfoLine inherits HorizontalLayout {
+    in property <string> key;
+    in property <string> value;
+    in property <color> value-color: Theme.fg;
+    height: 30px;
+    spacing: 12px;
+    Text {
+        width: 64px;
+        text: root.key;
+        color: Theme.mut;
+        font-size: 12.5px;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.value;
+        color: root.value-color;
+        font-size: 12.5px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+        horizontal-stretch: 1;
+        min-width: 0px;
+    }
+}

@@ -11,6 +11,8 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * 剪贴板同步（电脑端设置里「和手机同步剪贴板」开着时，配置里 clipSync = true；旧版电脑端没有这项，就不同步）：
@@ -41,26 +43,46 @@ object ClipSync {
         var written = 0L
     }
 
+    private val lock = Any()
+    private val execLock = Any()
+    private var executor: ExecutorService? = null
     private var incoming: Incoming? = null
+
+    fun postTask(block: () -> Unit) {
+        val ex = synchronized(execLock) {
+            executor?.takeUnless { it.isShutdown } ?: Executors.newSingleThreadExecutor { r ->
+                Thread(r, "suanniao-clip").apply { isDaemon = true }
+            }.also { executor = it }
+        }
+        runCatching { ex.execute(block) }
+    }
+
+    fun shutdown() {
+        synchronized(execLock) {
+            executor?.shutdownNow()
+            executor = null
+        }
+        synchronized(lock) { dropIncoming() }
+    }
 
     fun imageDir(context: Context) = File(context.cacheDir, "clip")
 
     fun mimeOf(name: String) = if (name.endsWith(".png")) "image/png" else "image/jpeg"
 
     /** clipImg：开始收一张（上一张没收完的丢掉） */
-    fun imageStart(context: Context, msg: JSONObject) {
+    fun imageStart(context: Context, msg: JSONObject) = synchronized(lock) {
         dropIncoming()
         val mime = if (msg.optString("mime") == "image/png") "image/png" else "image/jpeg"
         val size = msg.optLong("size")
-        if (size <= 0 || size > 16L * 1024 * 1024) return
+        if (size <= 0 || size > 16L * 1024 * 1024) return@synchronized
         val dir = imageDir(context).apply { mkdirs() }
         val file = File(dir, ".incoming")
         incoming = runCatching { Incoming(msg.optLong("id"), mime, size, file, FileOutputStream(file)) }
             .onFailure { Log.w(LinkService.TAG, "clip image open failed: ${it.message}") }.getOrNull()
     }
 
-    fun imagePart(msg: JSONObject) {
-        val inc = incoming?.takeIf { it.id == msg.optLong("id") } ?: return
+    fun imagePart(msg: JSONObject) = synchronized(lock) {
+        val inc = incoming?.takeIf { it.id == msg.optLong("id") } ?: return@synchronized
         val ok = runCatching {
             val bytes = Base64.decode(msg.optString("d"), Base64.DEFAULT)
             inc.out.write(bytes)
@@ -70,28 +92,28 @@ object ClipSync {
         if (!ok) dropIncoming()
     }
 
-    fun imageCancel(msg: JSONObject) {
+    fun imageCancel(msg: JSONObject) = synchronized(lock) {
         if (incoming?.id == msg.optLong("id")) dropIncoming()
     }
 
     /** clipImgEnd：收齐了就放进剪贴板，返回放进去没有；没在收这一张（同步关着、已经丢掉了）返回 null */
-    fun imageEnd(context: Context, msg: JSONObject): Boolean? {
-        val inc = incoming?.takeIf { it.id == msg.optLong("id") } ?: return null
+    fun imageEnd(context: Context, msg: JSONObject): Boolean? = synchronized(lock) {
+        val inc = incoming?.takeIf { it.id == msg.optLong("id") } ?: return@synchronized null
         incoming = null
         runCatching { inc.out.close() }
         if (inc.written != inc.size) {
             inc.file.delete()
-            return false
+            return@synchronized false
         }
         val name = "电脑剪贴板-${System.currentTimeMillis()}." + if (inc.mime == "image/png") "png" else "jpg"
         val file = File(inc.file.parentFile, name)
-        if (!inc.file.renameTo(file)) return false
+        if (!inc.file.renameTo(file)) return@synchronized false
         // 留最新的两张（刚粘贴的 App 可能还在读上一张），更早的删掉
         inc.file.parentFile?.listFiles { f -> !f.name.startsWith(".") }
             ?.sortedByDescending { it.lastModified() }?.drop(2)?.forEach { it.delete() }
         val uri = Uri.parse("content://${context.packageName}.clip/" + Uri.encode(name))
-        val cm = context.getSystemService(ClipboardManager::class.java) ?: return false
-        return runCatching {
+        val cm = context.getSystemService(ClipboardManager::class.java) ?: return@synchronized false
+        return@synchronized runCatching {
             cm.setPrimaryClip(ClipData(ClipDescription(LABEL_FROM_PC, arrayOf(inc.mime)), ClipData.Item(uri)))
         }.onFailure { Log.w(LinkService.TAG, "clip image write failed: ${it.message}") }.isSuccess
     }

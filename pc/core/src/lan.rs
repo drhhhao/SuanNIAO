@@ -7,15 +7,25 @@
 //!
 //! 认证过的连接交给 link::run_lan，和蓝牙连接跑一样的会话。
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-use suanniao_config::{self as config, LanPhone};
+use suanniao_config::{self as config, LanPhone, LanPipeReq, LanPipeResp};
 use suanniao_lan::{Identity, Pairings, Server};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
 use crate::{link, log, state};
 
@@ -24,6 +34,15 @@ const DEFAULT_PORT: u16 = 47820;
 /// 配对码 10 分钟有效；二维码开着时剩不到 1 分钟就换一个新的
 const PAIR_SECS: u64 = 600;
 const PAIR_RENEW_SECS: u64 = 60;
+/// 局域网同时处于 TLS/鉴权握手或会话中的最大并发连接数
+const MAX_CONCURRENT_ACCEPTS: usize = 16;
+/// 本地命名管道同时处理的并发客户端上限与单次读写超时（ms）
+const MAX_PIPE_CLIENTS: usize = 4;
+const PIPE_IO_TIMEOUT_MS: u32 = 3000;
+/// 单个 IP 60 秒内鉴权失败超过这么多次则短暂拒连
+const AUTH_FAIL_LIMIT: u32 = 10;
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_BAN_DURATION: Duration = Duration::from_secs(60);
 
 struct Lan {
     identity: Identity,
@@ -32,10 +51,84 @@ struct Lan {
     listening: AtomicBool,
     port: Mutex<u16>,
     addrs: Mutex<Vec<String>>,
-    /// 现在的配对码和过期时刻（Unix 秒）
+    /// 现在的配对码和过期时刻（Unix 秒）：仅保留在内存和管道响应中，不写入 status.json
     pair: Mutex<Option<(String, u64)>>,
+    /// 上次界面确认二维码还开着的时刻（超过 90 秒自动关闭 btpair/配对码）
+    pair_alive_at: Mutex<u64>,
     /// 刚扫码绑定上的手机名、时刻、走的哪种连接（"lan" / "bt"）
     just_paired: Mutex<(String, u64, &'static str)>,
+    accepts: Arc<AtomicUsize>,
+    limiter: Mutex<AuthLimiter>,
+}
+
+struct AcceptPermit(Arc<AtomicUsize>);
+
+impl AcceptPermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for AcceptPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct FailEntry {
+    fails: u32,
+    window_start: Option<Instant>,
+    banned_until: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct AuthLimiter {
+    entries: HashMap<IpAddr, FailEntry>,
+}
+
+impl AuthLimiter {
+    pub fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.prune(now);
+        self.entries
+            .get(&ip)
+            .is_none_or(|e| e.banned_until.is_none_or(|until| now >= until))
+    }
+
+    pub fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        self.prune(now);
+        let entry = self.entries.entry(ip).or_default();
+        if entry.window_start.is_none_or(|t| now.duration_since(t) > AUTH_FAIL_WINDOW) {
+            entry.window_start = Some(now);
+            entry.fails = 0;
+        }
+        entry.fails += 1;
+        if entry.fails > AUTH_FAIL_LIMIT {
+            entry.banned_until = Some(now + AUTH_BAN_DURATION);
+        }
+    }
+
+    pub fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        if self.entries.len() > 256 {
+            self.entries.retain(|_, e| {
+                e.banned_until.is_some_and(|u| now < u)
+                    || e.window_start.is_some_and(|t| now.duration_since(t) <= AUTH_FAIL_WINDOW)
+            });
+        }
+    }
 }
 
 static LAN: OnceLock<Lan> = OnceLock::new();
@@ -60,7 +153,10 @@ pub fn start() {
                 port: Mutex::new(0),
                 addrs: Mutex::new(local_addrs()),
                 pair: Mutex::new(None),
+                pair_alive_at: Mutex::new(0),
                 just_paired: Mutex::new((String::new(), 0, "")),
+                accepts: Arc::new(AtomicUsize::new(0)),
+                limiter: Mutex::new(AuthLimiter::default()),
             })
         })();
         let lan = match loaded {
@@ -77,6 +173,7 @@ pub fn start() {
             listen(lan);
         }
         refresh_status();
+        std::thread::Builder::new().name("lan-pipe".into()).spawn(move || pipe_server(lan)).ok();
         watch(lan);
     });
 }
@@ -106,68 +203,90 @@ fn listen(lan: &'static Lan) {
     log!("✅ 局域网连接已就绪：端口 {port}，地址 {}", lan.addrs.lock().unwrap().join("、"));
     state::update_status(|s| s.lan.error.clear());
     std::thread::spawn(move || {
+        let mut last_limit_log = Instant::now() - Duration::from_secs(60);
         for stream in listener.incoming() {
             let Ok(tcp) = stream else { continue };
-            let peer = tcp.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "?".into());
-            std::thread::spawn(move || match lan.server.accept(tcp, &lan.pairings) {
-                Ok((conn, phone)) => {
-                    if phone.newly_paired {
-                        log!("🔗 扫码绑定了手机：{}（{}）", phone.name, phone.model);
-                        *lan.pair.lock().unwrap() = None;
-                        *lan.just_paired.lock().unwrap() = (phone.name.clone(), config::now_secs(), "lan");
+            let peer_ip = tcp.peer_addr().map(|a| a.ip()).ok();
+            let peer = peer_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "?".into());
+            if let Some(ip) = peer_ip {
+                if !lan.limiter.lock().unwrap_or_else(|e| e.into_inner()).allow(ip, Instant::now()) {
+                    if last_limit_log.elapsed() >= Duration::from_secs(10) {
+                        last_limit_log = Instant::now();
+                        log!("🚫 暂时拒绝了来自 {peer} 的频繁局域网连接");
                     }
-                    link::run_lan(conn, phone.id);
+                    continue;
                 }
-                Err(e) => {
-                    let why = match e.reason() {
-                        "badCode" => "二维码过期了或者已经用过",
-                        "unknown" => "这部手机已经解除绑定",
-                        "badToken" => "手机的凭证不对",
-                        "timeout" => "超时",
-                        _ => "不是蒜鸟手机端或者数据不对",
-                    };
-                    log!("🚫 拒绝了来自 {peer} 的局域网连接：{why}（{}）", e.reason());
+            }
+            let Some(permit) = AcceptPermit::try_acquire(&lan.accepts, MAX_CONCURRENT_ACCEPTS) else {
+                if last_limit_log.elapsed() >= Duration::from_secs(10) {
+                    last_limit_log = Instant::now();
+                    log!("🚫 局域网连接太密集（上限 {MAX_CONCURRENT_ACCEPTS}），已限流丢弃 {peer}");
+                }
+                continue;
+            };
+            std::thread::spawn(move || {
+                let _permit = permit;
+                match lan.server.accept(tcp, &lan.pairings) {
+                    Ok((conn, phone)) => {
+                        if let Some(ip) = peer_ip {
+                            lan.limiter.lock().unwrap_or_else(|e| e.into_inner()).record_success(ip);
+                        }
+                        if phone.newly_paired {
+                            log!("🔗 扫码绑定了手机：{}（{}）", phone.name, phone.model);
+                            *lan.pair.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            *lan.just_paired.lock().unwrap_or_else(|e| e.into_inner()) = (phone.name.clone(), config::now_secs(), "lan");
+                        }
+                        drop(_permit);
+                        link::run_lan(conn, phone.id);
+                    }
+                    Err(e) => {
+                        if let Some(ip) = peer_ip {
+                            if matches!(e.reason(), "badCode" | "badToken" | "unknown" | "protocol") {
+                                lan.limiter.lock().unwrap_or_else(|e| e.into_inner()).record_failure(ip, Instant::now());
+                            }
+                        }
+                        let why = match e.reason() {
+                            "badCode" => "二维码过期了或者已经用过",
+                            "unknown" => "这部手机已经解除绑定",
+                            "badToken" => "手机的凭证不对",
+                            "timeout" => "超时",
+                            _ => "不是蒜鸟手机端或者数据不对",
+                        };
+                        log!("🚫 拒绝了来自 {peer} 的局域网连接：{why}（{}）", e.reason());
+                    }
                 }
             });
         }
     });
 }
 
-/// 每半秒看一次主界面的指令，每 10 秒看一次网卡地址
+/// 每 2 秒扫一次过期蓝牙配对、每 10 秒看一次网卡地址、检查二维码心跳超时
 fn watch(lan: &'static Lan) {
-    let mut handled = config::read_lan_command().map(|c| c.seq).unwrap_or(0);
-    // 上次退出时二维码还开着：主界面重开二维码会再写指令，这里不当真；
-    // 但没删掉的手机照删（后台没运行时点了「解除绑定」，删几次都一样）
+    // 兼容清理旧版残留的 lan-command.json
     if let Some(command) = config::read_lan_command() {
         remove_phones(lan, &command.remove);
+        let _ = std::fs::remove_file(config::lan_command_path());
         refresh_status();
     }
     let mut tick = 0u64;
     loop {
         std::thread::sleep(Duration::from_millis(500));
         tick += 1;
-        if let Some(command) = config::read_lan_command() {
-            if command.seq != handled {
-                handled = command.seq;
-                apply(lan, &command);
-            }
-            // 二维码一直开着：配对码快过期就换新的。界面 90 秒没重写指令（开着二维码时被关掉了）就不续了
-            if command.pairing && config::now_secs().saturating_sub(command.at) < 90 {
-                let renew = lan.pair.lock().unwrap().as_ref().is_some_and(|(_, exp)| exp.saturating_sub(config::now_secs()) < PAIR_RENEW_SECS);
-                if renew {
-                    new_code(lan);
-                }
-            }
+        // 界面开着二维码时每 30 秒会调一次 RenewPair；超过 90 秒没收到（界面关了/崩溃）就自动关闭配对窗口
+        let alive_at = *lan.pair_alive_at.lock().unwrap_or_else(|e| e.into_inner());
+        let has_pair = lan.pair.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if has_pair && config::now_secs().saturating_sub(alive_at) >= 90 {
+            close_pairing(lan);
         }
-        if tick % 10 == 0 {
+        if tick % 4 == 0 {
             crate::btpair::sweep();
         }
         if tick % 20 == 0 {
             let fresh = local_addrs();
-            let changed = *lan.addrs.lock().unwrap() != fresh;
+            let changed = *lan.addrs.lock().unwrap_or_else(|e| e.into_inner()) != fresh;
             if changed {
                 log!("🌐 这台电脑的局域网地址变了：{}", if fresh.is_empty() { "没有可用的网络".to_string() } else { fresh.join("、") });
-                *lan.addrs.lock().unwrap() = fresh;
+                *lan.addrs.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
                 refresh_status();
                 send_info();
             }
@@ -175,21 +294,246 @@ fn watch(lan: &'static Lan) {
     }
 }
 
-fn apply(lan: &'static Lan, command: &config::LanCommand) {
-    if command.pairing {
-        listen(lan);
-        let fresh = lan.pair.lock().unwrap().as_ref().is_none_or(|(_, exp)| *exp <= config::now_secs() + PAIR_RENEW_SECS);
-        if fresh {
-            new_code(lan);
+fn close_pairing(lan: &'static Lan) {
+    crate::btpair::close();
+    if lan.pair.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+        lan.pairings.cancel_pair_code();
+    }
+    refresh_status();
+}
+
+fn pipe_server(lan: &'static Lan) {
+    let pipe_name = HSTRING::from(config::LAN_PIPE);
+    let pipe_permits = Arc::new(AtomicUsize::new(0));
+    loop {
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                &pipe_name,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                PIPE_IO_TIMEOUT_MS,
+                None,
+            )
+        };
+        if pipe.is_invalid() {
+            log!("⚠ 创建局域网控制管道失败，1 秒后重试");
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
         }
-    } else {
-        crate::btpair::close();
-        if lan.pair.lock().unwrap().take().is_some() {
-            lan.pairings.cancel_pair_code();
+        if !connect_pipe_overlapped(pipe) {
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+            continue;
+        }
+        let Some(permit) = AcceptPermit::try_acquire(&pipe_permits, MAX_PIPE_CLIENTS) else {
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+            continue;
+        };
+        let raw_pipe = pipe.0 as usize;
+        std::thread::spawn(move || {
+            let _permit = permit;
+            let pipe = HANDLE(raw_pipe as *mut _);
+            handle_pipe_client(lan, pipe);
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+        });
+    }
+}
+
+fn connect_pipe_overlapped(pipe: HANDLE) -> bool {
+    let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return false;
+    };
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    let ok = match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
+        Ok(()) => true,
+        Err(_) => match unsafe { GetLastError() } {
+            ERROR_PIPE_CONNECTED => true,
+            ERROR_IO_PENDING => {
+                let waited = unsafe { WaitForSingleObject(event, INFINITE) };
+                if waited == WAIT_OBJECT_0 {
+                    let mut dummy = 0u32;
+                    unsafe { GetOverlappedResult(pipe, &ov, &mut dummy, false) }.is_ok()
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+    };
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    ok
+}
+
+fn read_pipe_timeout(pipe: HANDLE, buf: &mut [u8], timeout_ms: u32) -> Option<usize> {
+    let event = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    let mut read = 0u32;
+    let res = match unsafe { ReadFile(pipe, Some(buf), None, Some(&mut ov)) } {
+        Ok(()) => unsafe { GetOverlappedResult(pipe, &ov, &mut read, false) }.ok().map(|()| read as usize),
+        Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+            if unsafe { WaitForSingleObject(event, timeout_ms) } == WAIT_OBJECT_0 {
+                unsafe { GetOverlappedResult(pipe, &ov, &mut read, false) }.ok().map(|()| read as usize)
+            } else {
+                unsafe {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                    let _ = GetOverlappedResult(pipe, &ov, &mut read, true);
+                }
+                None
+            }
+        }
+        Err(_) => None,
+    };
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    res
+}
+
+fn write_pipe_timeout(pipe: HANDLE, data: &[u8], timeout_ms: u32) -> bool {
+    let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return false;
+    };
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    let mut written = 0u32;
+    let ok = match unsafe { WriteFile(pipe, Some(data), None, Some(&mut ov)) } {
+        Ok(()) => unsafe { GetOverlappedResult(pipe, &ov, &mut written, false) }.is_ok() && written as usize == data.len(),
+        Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+            if unsafe { WaitForSingleObject(event, timeout_ms) } == WAIT_OBJECT_0 {
+                unsafe { GetOverlappedResult(pipe, &ov, &mut written, false) }.is_ok() && written as usize == data.len()
+            } else {
+                unsafe {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                    let _ = GetOverlappedResult(pipe, &ov, &mut written, true);
+                }
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    ok
+}
+
+fn handle_pipe_client(lan: &'static Lan, pipe: HANDLE) {
+    let deadline = Instant::now() + Duration::from_millis(PIPE_IO_TIMEOUT_MS as u64);
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let mut got_line = false;
+    while buf.len() < 64 * 1024 {
+        let rem = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+        if rem == 0 {
+            return;
+        }
+        let Some(read) = read_pipe_timeout(pipe, &mut chunk, rem) else {
+            return;
+        };
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            buf.truncate(pos);
+            got_line = true;
+            break;
         }
     }
-    remove_phones(lan, &command.remove);
-    refresh_status();
+    if !got_line && buf.is_empty() {
+        return;
+    }
+    let resp = match serde_json::from_slice::<LanPipeReq>(&buf) {
+        Ok(req) => handle_pipe_req(lan, req),
+        Err(_) => LanPipeResp { ok: false, error: "指令格式不对".into(), ..Default::default() },
+    };
+    if let Ok(mut out) = serde_json::to_vec(&resp) {
+        out.push(b'\n');
+        if write_pipe_timeout(pipe, &out, PIPE_IO_TIMEOUT_MS) {
+            // 正常客户端读完响应后会立刻关闭句柄（<1ms 返回 EOF/BrokenPipe）；卡死的客户端最多等 500ms 后强拆，
+            // 避免阻塞式 FlushFileBuffers 永久占死管道与工作线程
+            let mut drain = [0u8; 1];
+            let _ = read_pipe_timeout(pipe, &mut drain, 500);
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn handle_pipe_req_bytes(req_bytes: &[u8]) -> Option<LanPipeReq> {
+    serde_json::from_slice::<LanPipeReq>(req_bytes).ok()
+}
+
+fn handle_pipe_req(lan: &'static Lan, req: LanPipeReq) -> LanPipeResp {
+    match req {
+        LanPipeReq::OpenPair => {
+            listen(lan);
+            *lan.pair_alive_at.lock().unwrap_or_else(|e| e.into_inner()) = config::now_secs();
+            let fresh = lan
+                .pair
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|(_, exp)| *exp <= config::now_secs() + PAIR_RENEW_SECS);
+            if fresh {
+                new_code(lan);
+            }
+            pipe_snapshot(lan, true)
+        }
+        LanPipeReq::RenewPair => {
+            listen(lan);
+            *lan.pair_alive_at.lock().unwrap_or_else(|e| e.into_inner()) = config::now_secs();
+            let renew = lan
+                .pair
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|(_, exp)| exp.saturating_sub(config::now_secs()) < PAIR_RENEW_SECS);
+            if renew {
+                new_code(lan);
+            }
+            pipe_snapshot(lan, true)
+        }
+        LanPipeReq::ClosePair => {
+            close_pairing(lan);
+            pipe_snapshot(lan, false)
+        }
+        LanPipeReq::RemovePhone { id } => {
+            remove_phones(lan, &[id]);
+            refresh_status();
+            pipe_snapshot(lan, false)
+        }
+    }
+}
+
+fn pipe_snapshot(lan: &Lan, with_pair: bool) -> LanPipeResp {
+    let (pair_code, pair_expires) = if with_pair {
+        lan.pair.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+    } else {
+        (String::new(), 0)
+    };
+    let error = state::status().lan.error;
+    LanPipeResp {
+        ok: true,
+        pc_id: lan.identity.pc_id().to_string(),
+        fingerprint: lan.identity.fingerprint(),
+        port: *lan.port.lock().unwrap_or_else(|e| e.into_inner()),
+        addrs: lan.addrs.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        bt_addr: crate::btpair::qr_addr(),
+        pair_code,
+        pair_expires,
+        error,
+    }
 }
 
 /// 解除绑定这些手机；已经删掉的跳过（界面每次都把没确认删掉的写上）
@@ -232,11 +576,10 @@ pub fn refresh_status() {
             last_seen: p.last_seen,
         })
         .collect();
-    let (code, expires) = lan.pair.lock().unwrap().clone().unwrap_or_default();
-    let just = lan.just_paired.lock().unwrap().clone();
+    let just = lan.just_paired.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let listening = lan.listening.load(Ordering::SeqCst);
-    let port = *lan.port.lock().unwrap();
-    let addrs = lan.addrs.lock().unwrap().clone();
+    let port = *lan.port.lock().unwrap_or_else(|e| e.into_inner());
+    let addrs = lan.addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let bt_addr = crate::btpair::qr_addr();
     state::update_status(|s| {
         s.lan.listening = listening;
@@ -244,8 +587,9 @@ pub fn refresh_status() {
         s.lan.addrs = addrs;
         s.lan.pc_id = lan.identity.pc_id().to_string();
         s.lan.fingerprint = lan.identity.fingerprint();
-        s.lan.pair_code = code;
-        s.lan.pair_expires = expires;
+        // 一次性配对码绝不以明文落盘到 status.json（只经命名管道内存传给界面）
+        s.lan.pair_code.clear();
+        s.lan.pair_expires = 0;
         s.lan.just_paired = just.0;
         s.lan.just_paired_at = just.1;
         s.lan.just_paired_via = just.2.to_string();
@@ -362,4 +706,44 @@ pub fn local_addrs() -> Vec<String> {
     }
     out.truncate(4);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn auth_limiter_bans_and_expires() {
+        let mut limiter = AuthLimiter::default();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let t0 = Instant::now();
+        for _ in 0..=AUTH_FAIL_LIMIT {
+            assert!(limiter.allow(ip, t0));
+            limiter.record_failure(ip, t0);
+        }
+        assert!(!limiter.allow(ip, t0 + Duration::from_secs(10)));
+        assert!(limiter.allow(ip, t0 + AUTH_BAN_DURATION + Duration::from_secs(1)));
+        limiter.record_success(ip);
+        assert!(limiter.allow(ip, t0));
+    }
+
+    #[test]
+    fn accept_permit_enforces_limit_and_releases() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let p1 = AcceptPermit::try_acquire(&counter, 2).unwrap();
+        let p2 = AcceptPermit::try_acquire(&counter, 2).unwrap();
+        assert!(AcceptPermit::try_acquire(&counter, 2).is_none());
+        drop(p1);
+        assert!(AcceptPermit::try_acquire(&counter, 2).is_some());
+        drop(p2);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pipe_request_round_trip() {
+        let json = serde_json::to_vec(&LanPipeReq::RemovePhone { id: "abc".into() }).unwrap();
+        assert_eq!(handle_pipe_req_bytes(&json), Some(LanPipeReq::RemovePhone { id: "abc".into() }));
+        assert!(handle_pipe_req_bytes(b"not-json").is_none());
+    }
 }

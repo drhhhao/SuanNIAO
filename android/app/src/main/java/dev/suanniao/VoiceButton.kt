@@ -240,6 +240,14 @@ class VoiceButton(
     /** 正在录音或者还在收尾（这时别弹面板、别调暗屏幕） */
     fun isBusy() = active
 
+    /** 锁定说话期间用户操作了触控板或按键，锁定当前已发前缀，避免后续语音改字跨光标盲发退格误删 */
+    fun lockSentPrefix() {
+        if (latched) press?.lockSentPrefix()
+    }
+
+    /** 断线时 LinkService 抢救回来的未送达文字：若正在本次按住中且恰好是刚刚发出的尾部，由本次按住统一在收尾时暂存，避免重复 */
+    fun absorbUnsentText(rescued: String): Boolean = press?.absorbUnsent(rescued) == true
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
@@ -729,6 +737,8 @@ class VoiceButton(
         /** 识别出的全部文字 / 其中已经发到电脑上的部分 */
         private var text = ""
         private var sent = ""
+        private var lockedLen = 0
+        private var clampedNoticed = false
         var ready = false
             private set
         var finishing = false
@@ -742,6 +752,19 @@ class VoiceButton(
         private val pauseMs = maxOf(SENTENCE_PAUSE_MS, if (cloud || model == null) 0 else LocalAsr.chunkMs(model) * 3 / 2)
 
         val isOffline get() = offline
+
+        fun lockSentPrefix() {
+            lockedLen = sent.length
+        }
+
+        fun absorbUnsent(rescued: String): Boolean {
+            if (done || cancelled || rescued.isEmpty() || !sent.endsWith(rescued)) return false
+            sent = sent.substring(0, sent.length - rescued.length)
+            lockedLen = minOf(lockedLen, sent.length)
+            offline = true
+            if (press === this) refresh()
+            return true
+        }
 
         init {
             previous?.next = this
@@ -817,26 +840,30 @@ class VoiceButton(
             if (cancelled || previous?.done == false) return
             previous = null
             if (!offline) {
-                val common = sent.commonPrefixWith(text).length
-                val delete = sent.codePointCount(common, sent.length)
-                val insert = text.substring(common)
+                val edit = computeLiveEdit(sent, text, lockedLen, MAX_SAFE_LIVE_BACKSPACES)
                 val ok = if (live) {
                     // 一个字都没识别出来就不发最后那段：电脑端设了「发送后回车」时会白按一下回车
-                    if (delete > 0 || insert.isNotEmpty() || (last && text.isNotEmpty())) onTyping(delete, insert, last) else true
+                    if (edit.delete > 0 || edit.insert.isNotEmpty() || (last && text.isNotEmpty())) onTyping(edit.delete, edit.insert, last) else true
                 } else {
-                    (delete == 0 || onTyping(delete, "", false)) && (insert.isBlank() || onSend(insert))
+                    (edit.delete == 0 || onTyping(edit.delete, "", false)) && (edit.insert.isBlank() || onSend(edit.insert))
                 }
                 if (ok) {
-                    sent = text
+                    sent = edit.nextSent
+                    lockedLen = edit.nextLockedLen
+                    if (edit.clamped && !clampedNoticed) {
+                        clampedNoticed = true
+                        onNotice("前面改动太远，已保留原字并继续输入")
+                    }
                 } else {
                     // 说到一半断了：已经打出去的留着，剩下的收尾后存到手机上，连上后也不自动补发
                     offline = true
-                    sent = text.substring(0, common)
+                    sent = text.substring(0, edit.sentPrefixInText)
                     if (press === this) refresh()
                 }
             }
             if (offline && last) {
-                val rest = text.substring(sent.commonPrefixWith(text).length).trim()
+                val common = commonCodePointPrefixLength(sent, text)
+                val rest = text.substring(common).trim()
                 if (rest.isNotEmpty()) onStash(rest)
                 sent = text
             }
@@ -861,7 +888,9 @@ class VoiceButton(
     override fun onResults(results: Bundle?) {
         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
             .ifEmpty { partial.trim() }
-        Log.i(LinkService.TAG, "识别结果「$text」（这一段开始后 ${SystemClock.uptimeMillis() - startedAt} ms）")
+        val elapsed = SystemClock.uptimeMillis() - startedAt
+        if (BuildConfig.DEBUG) Log.i(LinkService.TAG, "识别结果「$text」（这一段开始后 $elapsed ms）")
+        else Log.i(LinkService.TAG, "识别结果 ${text.length} 字（这一段开始后 $elapsed ms）")
         endSegment()
         if (text.isNotEmpty()) {
             lastResultAt = SystemClock.uptimeMillis()
@@ -943,7 +972,178 @@ class VoiceButton(
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
-    private companion object {
+    internal data class LiveEdit(
+        val delete: Int,
+        val insert: String,
+        val nextSent: String,
+        val nextLockedLen: Int,
+        val sentPrefixInText: Int,
+        val clamped: Boolean = false,
+    )
+
+    internal companion object {
+        /** 边说边打单次最多安全退格字数：覆盖豆包二/三遍对整句的回头纠错，同时留足写队列（512）余量 */
+        const val MAX_SAFE_LIVE_BACKSPACES = 200
+        private const val LOCK_ALIGN_PUNCT = "，。！？；：、…,.!?;: "
+
+        /** 按 Unicode 码点步进计算公共前缀，避免在高低代理之间劈开 Emoji */
+        fun commonCodePointPrefixLength(a: String, b: String): Int {
+            var i = 0
+            val n = minOf(a.length, b.length)
+            while (i < n) {
+                val cpA = a.codePointAt(i)
+                val cpB = b.codePointAt(i)
+                if (cpA != cpB) break
+                i += Character.charCount(cpA)
+            }
+            return i
+        }
+
+        private fun snapCodePointBoundary(s: String, index: Int): Int {
+            val pos = index.coerceIn(0, s.length)
+            if (pos > 0 && pos < s.length && Character.isHighSurrogate(s[pos - 1]) && Character.isLowSurrogate(s[pos])) {
+                return pos - 1
+            }
+            return pos
+        }
+
+        private fun closestIndexOf(text: String, needle: String, from: Int, to: Int, target: Int): Int {
+            val maxStart = minOf(to, text.length - needle.length)
+            if (needle.isEmpty() || from > maxStart) return -1
+            var best = -1
+            var bestDist = Int.MAX_VALUE
+            var cur = from.coerceAtLeast(0)
+            while (cur <= maxStart) {
+                val hit = text.indexOf(needle, cur)
+                if (hit < 0 || hit > maxStart) break
+                val dist = kotlin.math.abs(hit - target)
+                if (dist < bestDist) {
+                    bestDist = dist
+                    best = hit
+                }
+                cur = hit + 1
+            }
+            return best
+        }
+
+        /**
+         * 当 lockedLen 之前的已发文字被二/三遍识别改写时，在新的 text 里找原边界对应位置，
+         * 避免跨光标退格，也不把在线状态误判成断线暂存。
+         */
+        internal fun alignLockedBoundary(sent: String, text: String, lockedLen: Int): Int {
+            if (text.isEmpty()) return 0
+            val locked = snapCodePointBoundary(sent, lockedLen)
+            val window = 24
+            val minPos = (locked - window).coerceAtLeast(0)
+            val maxPos = (locked + window).coerceAtMost(text.length)
+
+            val tail = sent.substring(locked)
+            if (tail.isNotEmpty()) {
+                var len = minOf(8, tail.length)
+                while (len >= 2) {
+                    if (len < tail.length && Character.isHighSurrogate(tail[len - 1]) && Character.isLowSurrogate(tail[len])) {
+                        len--
+                        continue
+                    }
+                    val found = closestIndexOf(text, tail.substring(0, len), minPos, maxPos, locked)
+                    if (found >= 0) return snapCodePointBoundary(text, found)
+                    len--
+                }
+            }
+
+            fun matchHeadEnd(head: String, targetEnd: Int): Int {
+                var len = minOf(8, head.length)
+                while (len >= 2) {
+                    val start = head.length - len
+                    if (start > 0 && Character.isHighSurrogate(head[start - 1]) && Character.isLowSurrogate(head[start])) {
+                        len--
+                        continue
+                    }
+                    val needle = head.substring(start)
+                    val found = closestIndexOf(text, needle, (minPos - len).coerceAtLeast(0), maxPos, targetEnd - len)
+                    if (found >= 0) return snapCodePointBoundary(text, found + len)
+                    len--
+                }
+                return -1
+            }
+
+            val head = sent.substring(0, locked)
+            if (head.isNotEmpty()) {
+                val direct = matchHeadEnd(head, locked)
+                if (direct >= 0) return direct
+                val trimmed = head.trimEnd { it in LOCK_ALIGN_PUNCT }
+                if (trimmed.isNotEmpty() && trimmed.length < head.length) {
+                    val hit = matchHeadEnd(trimmed, trimmed.length)
+                    if (hit >= 0) {
+                        var end = hit
+                        while (end < text.length && text[end] in LOCK_ALIGN_PUNCT) end++
+                        return snapCodePointBoundary(text, end)
+                    }
+                }
+            }
+
+            return snapCodePointBoundary(text, minOf(locked, text.length))
+        }
+
+        /**
+         * 计算这次边说边打需要退格多少字、插入什么字。
+         * - 常规（未跨锁定前缀且退格数 <= maxBackspaces）：直接退格并写入豆包纠错后的最新文本。
+         * - 跨锁定前缀或超出极端上限：冻结前面已打出的字，只对边界后的新增/可编辑部分做增量更新，不切 offline、不弹「没发出去」。
+         */
+        internal fun computeLiveEdit(
+            sent: String,
+            text: String,
+            lockedLen: Int,
+            maxBackspaces: Int = MAX_SAFE_LIVE_BACKSPACES,
+        ): LiveEdit {
+            val safeLocked = snapCodePointBoundary(sent, lockedLen)
+            val common = commonCodePointPrefixLength(sent, text)
+            if (common >= safeLocked) {
+                val delete = sent.codePointCount(common, sent.length)
+                if (delete <= maxBackspaces) {
+                    return LiveEdit(
+                        delete = delete,
+                        insert = text.substring(common),
+                        nextSent = text,
+                        nextLockedLen = safeLocked,
+                        sentPrefixInText = common,
+                    )
+                }
+                val alignedEnd = alignLockedBoundary(sent, text, sent.length)
+                return LiveEdit(
+                    delete = 0,
+                    insert = text.substring(alignedEnd),
+                    nextSent = text,
+                    nextLockedLen = alignedEnd,
+                    sentPrefixInText = alignedEnd,
+                    clamped = true,
+                )
+            }
+            val aligned = alignLockedBoundary(sent, text, safeLocked)
+            val sentTail = sent.substring(safeLocked)
+            val textTail = text.substring(aligned)
+            val tailCommon = commonCodePointPrefixLength(sentTail, textTail)
+            val delete = sentTail.codePointCount(tailCommon, sentTail.length)
+            if (delete <= maxBackspaces) {
+                return LiveEdit(
+                    delete = delete,
+                    insert = textTail.substring(tailCommon),
+                    nextSent = text,
+                    nextLockedLen = aligned,
+                    sentPrefixInText = aligned + tailCommon,
+                )
+            }
+            val alignedEnd = alignLockedBoundary(sent, text, sent.length)
+            return LiveEdit(
+                delete = 0,
+                insert = text.substring(alignedEnd),
+                nextSent = text,
+                nextLockedLen = alignedEnd,
+                sentPrefixInText = alignedEnd,
+                clamped = true,
+            )
+        }
+
         /** 小米引擎开始后约 5 秒没听到说话会报「网络超时」；超过这个时长的「网络超时」按停顿处理 */
         const val PAUSE_TIMEOUT_MS = 4000L
         /** 锁定后这么久一句话都没识别出来，就自动结束 */

@@ -9,10 +9,9 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
-import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 import kotlin.math.max
@@ -50,6 +49,8 @@ class FileSender(private val service: LinkService) {
         /** 局域网上发了这么多才算速度；每秒不到这么多 KB 算慢 */
         private const val MEASURE_MIN = 1L shl 20
         private const val SLOW_KBPS = 1024
+        private const val MAX_SHRINK_SOURCE = 64L shl 20
+        private val STOP_BATCH: List<Item> = ArrayList(0)
 
         /** 蒜鸟的界面正开在前台 */
         private fun inForeground(): Boolean = ActivityManager.RunningAppProcessInfo()
@@ -98,6 +99,7 @@ class FileSender(private val service: LinkService) {
     private var ackError: String? = null
     private var done: JSONObject? = null
     @Volatile private var cancelBatch = false
+    @Volatile private var stopped = false
     @Volatile var busy = false
         private set
     /** 这一批在局域网上发的（只算 1 MB 以上的文件，小文件主要是来回等）：字节、用时（不算给触控板让路的时间）、块数、其中蒜鸟在前台的块数 */
@@ -111,11 +113,17 @@ class FileSender(private val service: LinkService) {
     }
 
     fun enqueue(items: List<Item>) {
-        if (items.isNotEmpty()) queue.add(items)
+        if (!stopped && items.isNotEmpty()) queue.add(items)
     }
 
     /** 分享来的是一段文字：放进电脑剪贴板（和剪贴板同步一样的 clip 消息；电脑上关了剪贴板同步就不放） */
     fun sendText(text: String) {
+        if (text.toByteArray(Charsets.UTF_8).size > 256 * 1024) {
+            service.post {
+                service.fileListener.onFilesDone(emptyList(), listOf("这段文字超过 256 KB，没发出去"), null)
+            }
+            return
+        }
         thread(name = "file-sender-text", isDaemon = true) {
             val link = waitForLink()
             val ok = link != null && link.write(JSONObject().put("t", "clip").put("s", text))
@@ -140,6 +148,16 @@ class FileSender(private val service: LinkService) {
         synchronized(lock) { lock.notifyAll() }
     }
 
+    fun onLinkLost() {
+        synchronized(lock) { lock.notifyAll() }
+    }
+
+    fun shutdown() {
+        stopped = true
+        cancel()
+        queue.offer(STOP_BATCH)
+    }
+
     /** 读线程收到 fileAck / fileDone */
     fun onReply(msg: JSONObject) = synchronized(lock) {
         if (msg.optLong("id") != currentId) return
@@ -151,8 +169,9 @@ class FileSender(private val service: LinkService) {
     }
 
     private fun loop() {
-        while (true) {
+        while (!stopped) {
             val batch = queue.take()
+            if (stopped || batch === STOP_BATCH) break
             busy = true
             cancelBatch = false
             lanBytes = 0L
@@ -162,15 +181,33 @@ class FileSender(private val service: LinkService) {
             val batchId = System.nanoTime() and Long.MAX_VALUE
             val sent = ArrayList<String>()
             val failures = ArrayList<String>()
+            var lastLink: LinkService.FileLink? = null
             batch.forEachIndexed { index, item ->
                 if (cancelBatch) {
                     failures += "${item.name}：取消了"
+                    lastLink?.takeIf { it.alive }?.write(JSONObject().put("t", "fileSkip").put("batch", batchId).put("count", batch.size))
                 } else {
-                    val error = runCatching { sendOne(item, batchId, index, batch.size) }
-                        .getOrElse { e -> Log.w(TAG, "send failed", e); "出错了（${e.message ?: e.javaClass.simpleName}）" }
-                    if (error == null) sent += item.name else failures += "${item.name}：$error"
+                    val outcome = runCatching { sendOne(item, batchId, index, batch.size) }
+                        .getOrElse { e ->
+                            Log.w(TAG, "send failed", e)
+                            Result(null, "出错了（${e.message ?: e.javaClass.simpleName}）", false)
+                        }
+                    if (outcome.link != null) lastLink = outcome.link
+                    if (outcome.error == null) {
+                        sent += item.name
+                    } else {
+                        failures += "${item.name}：${outcome.error}"
+                        if (!outcome.notifiedPc) {
+                            (outcome.link ?: service.fileLink())?.takeIf { it.alive }
+                                ?.write(JSONObject().put("t", "fileSkip").put("batch", batchId).put("count", batch.size))
+                        }
+                    }
                 }
                 runCatching { item.input.close() }
+            }
+            if (sent.isNotEmpty() && failures.isNotEmpty()) {
+                (lastLink ?: service.fileLink())?.takeIf { it.alive }
+                    ?.write(JSONObject().put("t", "batchDone").put("batch", batchId))
             }
             busy = false
             // 局域网平常每秒 3～4 MB；不到 1 MB 算慢（发了 1 MB 以上才算得准）
@@ -180,87 +217,104 @@ class FileSender(private val service: LinkService) {
         }
     }
 
-    /** 发一个文件，成功返回 null，失败返回原因 */
-    private fun sendOne(original: Item, batchId: Long, index: Int, count: Int): String? {
-        val link = waitForLink() ?: return "没连上电脑"
-        if (!link.files) return "电脑端版本太旧，先更新电脑端"
+    private class Result(val link: LinkService.FileLink?, val error: String?, val notifiedPc: Boolean)
+
+    /** 发一个文件 */
+    private fun sendOne(original: Item, batchId: Long, index: Int, count: Int): Result {
+        val link = waitForLink() ?: return Result(null, "没连上电脑", false)
+        if (!link.files) return Result(link, "电脑端版本太旧，先更新电脑端", false)
         var item = original
-        if (!link.lan) {
-            val image = item.mime?.startsWith("image/") == true && item.mime != "image/gif"
-            if (image && item.size in BT_SHRINK_IMAGE..(64L shl 20)) item = shrink(item)
-            if (item.size < 0 || item.size > BT_MAX) {
-                val minutes = max(1, ((if (item.size > 0) item.size else BT_MAX) / (55 * 1024) / 60).toInt())
-                return if (item.size > 0) "${human(item.size)} 走蓝牙要传约 $minutes 分钟，连上局域网再发" else "不知道多大，蓝牙上不发，连上局域网再发"
+        var tempToDelete: File? = null
+        try {
+            if (!link.lan) {
+                val image = item.mime?.startsWith("image/") == true && item.mime != "image/gif"
+                if (image && item.size in BT_SHRINK_IMAGE..MAX_SHRINK_SOURCE) {
+                    val shrunk = shrink(item)
+                    item = shrunk.first
+                    tempToDelete = shrunk.second
+                }
+                if (item.size < 0 || item.size > BT_MAX) {
+                    val minutes = max(1, ((if (item.size > 0) item.size else BT_MAX) / (55 * 1024) / 60).toInt())
+                    val msg = if (item.size > 0) "${human(item.size)} 走蓝牙要传约 $minutes 分钟，连上局域网再发" else "不知道多大，蓝牙上不发，连上局域网再发"
+                    return Result(link, msg, false)
+                }
+            }
+            val id = (System.nanoTime() xor (index.toLong() shl 48)) and Long.MAX_VALUE
+            synchronized(lock) {
+                currentId = id
+                acked = -1
+                ackError = null
+                done = null
+            }
+            val start = JSONObject().put("t", "fileStart").put("id", id).put("batch", batchId).put("index", index).put("count", count)
+                .put("name", item.name).put("size", item.size).put("mime", item.mime ?: "")
+            if (!link.write(start)) return Result(link, "没发出去，连接断了", false)
+            waitFor(8000, link) { acked >= 0 || ackError != null }?.let { return Result(link, it, false) }
+            val chunk = if (link.lan) LAN_CHUNK else BT_CHUNK
+            val window = if (link.lan) LAN_WINDOW else BT_WINDOW
+            val buffer = ByteArray(chunk)
+            var sent = 0L
+            var lastReport = 0L
+            val began = System.currentTimeMillis()
+            var yielded = 0L
+            var parts = 0
+            var foregroundParts = 0
+            report(index, count, item.name, 0, item.size)
+            while (true) {
+                val n = readFully(item.input, buffer)
+                if (n <= 0) break
+                // 电脑确认写好的离发出去的不能差太多：不然连接里堆着文件数据，触控板的消息要排在后面
+                waitFor(20_000, link) { sent - acked + n <= window }?.let { return Result(link, abort(link, id, it), true) }
+                val y0 = System.currentTimeMillis()
+                while (System.currentTimeMillis() - service.lastInputAt < INPUT_YIELD_MS && !cancelBatch && link.alive) Thread.sleep(50)
+                yielded += System.currentTimeMillis() - y0
+                if (link.lan) {
+                    parts++
+                    if (inForeground()) foregroundParts++
+                }
+                if (cancelBatch) return Result(link, abort(link, id, "取消了"), true)
+                if (!link.alive) return Result(link, "连接断了，没发完", true)
+                val data = Base64.encodeToString(buffer, 0, n, Base64.NO_WRAP)
+                if (!link.write(JSONObject().put("t", "filePart").put("id", id).put("d", data))) return Result(link, "连接断了，没发完", true)
+                sent += n
+                val now = System.currentTimeMillis()
+                if (now - lastReport > 250) {
+                    lastReport = now
+                    report(index, count, item.name, sent, item.size)
+                }
+            }
+            if (item.size >= 0 && sent != item.size) return Result(link, abort(link, id, "文件读到一半读不下去了"), true)
+            if (!link.write(JSONObject().put("t", "fileEnd").put("id", id))) return Result(link, "连接断了，没发完", true)
+            val took = System.currentTimeMillis() - began - yielded
+            Log.i(TAG, "sent ${item.name} $sent B via ${if (link.lan) "lan" else "bt"} in $took ms (+$yielded ms yielding), foreground $foregroundParts/$parts")
+            if (link.lan && sent >= MEASURE_MIN) {
+                lanBytes += sent
+                lanMs += took
+                lanParts += parts
+                lanForegroundParts += foregroundParts
+            }
+            report(index, count, item.name, sent, item.size)
+            waitFor(60_000, link) { done != null || ackError != null }?.let { return Result(link, it, true) }
+            val result = synchronized(lock) { done }
+            val err = if (result?.optBoolean("ok") == true) null else result?.optString("error")?.ifBlank { null } ?: "电脑没收好"
+            return Result(link, err, true)
+        } finally {
+            if (tempToDelete != null) {
+                runCatching { item.input.close() }
+                tempToDelete.delete()
             }
         }
-        val id = (System.nanoTime() xor (index.toLong() shl 48)) and Long.MAX_VALUE
-        synchronized(lock) {
-            currentId = id
-            acked = -1
-            ackError = null
-            done = null
-        }
-        val start = JSONObject().put("t", "fileStart").put("id", id).put("batch", batchId).put("index", index).put("count", count)
-            .put("name", item.name).put("size", item.size).put("mime", item.mime ?: "")
-        if (!link.write(start)) return "没发出去，连接断了"
-        waitFor(8000) { acked >= 0 || ackError != null }?.let { return it }
-        val chunk = if (link.lan) LAN_CHUNK else BT_CHUNK
-        val window = if (link.lan) LAN_WINDOW else BT_WINDOW
-        val buffer = ByteArray(chunk)
-        var sent = 0L
-        var lastReport = 0L
-        val began = System.currentTimeMillis()
-        var yielded = 0L
-        var parts = 0
-        var foregroundParts = 0
-        report(index, count, item.name, 0, item.size)
-        while (true) {
-            val n = readFully(item.input, buffer)
-            if (n <= 0) break
-            // 电脑确认写好的离发出去的不能差太多：不然连接里堆着文件数据，触控板的消息要排在后面
-            waitFor(20_000) { sent - acked + n <= window }?.let { return abort(link, id, it) }
-            val y0 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - service.lastInputAt < INPUT_YIELD_MS && !cancelBatch) Thread.sleep(50)
-            yielded += System.currentTimeMillis() - y0
-            if (link.lan) {
-                parts++
-                if (inForeground()) foregroundParts++
-            }
-            if (cancelBatch) return abort(link, id, "取消了")
-            if (!link.alive) return "连接断了，没发完"
-            val data = Base64.encodeToString(buffer, 0, n, Base64.NO_WRAP)
-            if (!link.write(JSONObject().put("t", "filePart").put("id", id).put("d", data))) return "连接断了，没发完"
-            sent += n
-            val now = System.currentTimeMillis()
-            if (now - lastReport > 250) {
-                lastReport = now
-                report(index, count, item.name, sent, item.size)
-            }
-        }
-        if (item.size >= 0 && sent != item.size) return abort(link, id, "文件读到一半读不下去了")
-        if (!link.write(JSONObject().put("t", "fileEnd").put("id", id))) return "连接断了，没发完"
-        val took = System.currentTimeMillis() - began - yielded
-        Log.i(TAG, "sent ${item.name} $sent B via ${if (link.lan) "lan" else "bt"} in $took ms (+$yielded ms yielding), foreground $foregroundParts/$parts")
-        if (link.lan && sent >= MEASURE_MIN) {
-            lanBytes += sent
-            lanMs += took
-            lanParts += parts
-            lanForegroundParts += foregroundParts
-        }
-        report(index, count, item.name, sent, item.size)
-        waitFor(60_000) { done != null || ackError != null }?.let { return it }
-        val result = synchronized(lock) { done }
-        return if (result?.optBoolean("ok") == true) null else result?.optString("error")?.ifBlank { null } ?: "电脑没收好"
     }
 
-    /** 等条件成立；出错（电脑回了错误、取消了、连接断了、等太久）返回原因 */
-    private fun waitFor(timeoutMs: Long, ready: () -> Boolean): String? {
+    /** 等条件成立；断线、出错、取消、超时立刻返回原因 */
+    private fun waitFor(timeoutMs: Long, link: LinkService.FileLink, ready: () -> Boolean): String? {
         val until = System.currentTimeMillis() + timeoutMs
         synchronized(lock) {
             while (true) {
                 ackError?.let { return it }
                 if (ready()) return null
                 if (cancelBatch) return "取消了"
+                if (!link.alive) return "连接断了，没发完"
                 val left = until - System.currentTimeMillis()
                 if (left <= 0) return "电脑一直没回应"
                 lock.wait(minOf(left, 500))
@@ -277,7 +331,7 @@ class FileSender(private val service: LinkService) {
     private fun waitForLink(): LinkService.FileLink? {
         repeat(30) {
             service.fileLink()?.let { return it }
-            if (cancelBatch) return null
+            if (cancelBatch || stopped) return null
             Thread.sleep(500)
         }
         return null
@@ -297,27 +351,54 @@ class FileSender(private val service: LinkService) {
         return total
     }
 
-    /** 照片压成长边不超过 2048 的 JPEG（系统解码器会按 EXIF 转正，也认 HEIC）；压不了、压完反而更大就发原图 */
-    private fun shrink(item: Item): Item {
-        val bytes = item.input.readBytes()
-        val whole = Item(item.name, bytes.size.toLong(), item.mime, ByteArrayInputStream(bytes))
-        return runCatching { shrunk(item, bytes) }.onFailure { Log.w(TAG, "shrink failed: ${it.message}") }.getOrNull() ?: whole
+    /** 照片流式落临时文件并压成长边不超过 2048 的 JPEG，避免整张原图读入 Java 堆导致 OOM */
+    private fun shrink(item: Item): Pair<Item, File?> {
+        val srcFile = File.createTempFile("shrink-src-", ".tmp", service.cacheDir)
+        var copied = 0L
+        try {
+            FileOutputStream(srcFile).use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = item.input.read(buf)
+                    if (n < 0) break
+                    copied += n
+                    if (copied > MAX_SHRINK_SOURCE) {
+                        srcFile.delete()
+                        return item to null
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            val dstFile = File.createTempFile("shrink-dst-", ".jpg", service.cacheDir)
+            val ok = runCatching { shrunk(srcFile, dstFile) }.onFailure { Log.w(TAG, "shrink failed: ${it.message}") }.getOrDefault(false)
+            if (ok && dstFile.length() < copied) {
+                srcFile.delete()
+                val stem = item.name.substringBeforeLast('.', item.name)
+                return Item("$stem.jpg", dstFile.length(), "image/jpeg", dstFile.inputStream()) to dstFile
+            }
+            dstFile.delete()
+            return Item(item.name, copied, item.mime, srcFile.inputStream()) to srcFile
+        } catch (e: Exception) {
+            srcFile.delete()
+            throw e
+        }
     }
 
-    private fun shrunk(item: Item, bytes: ByteArray): Item? {
-        val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+    private fun shrunk(srcFile: File, dstFile: File): Boolean {
+        val source = ImageDecoder.createSource(srcFile)
         val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             val (w, h) = info.size.width to info.size.height
             val scale = minOf(1.0, SHRINK_SIDE.toDouble() / max(w, h))
             decoder.setTargetSize(max(1, (w * scale).roundToInt()), max(1, (h * scale).roundToInt()))
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
-        bitmap.recycle()
-        val jpeg = out.toByteArray()
-        if (jpeg.size >= bytes.size) return null
-        val stem = item.name.substringBeforeLast('.', item.name)
-        return Item("$stem.jpg", jpeg.size.toLong(), "image/jpeg", ByteArrayInputStream(jpeg))
+        return try {
+            FileOutputStream(dstFile).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            }
+            true
+        } finally {
+            bitmap.recycle()
+        }
     }
 }

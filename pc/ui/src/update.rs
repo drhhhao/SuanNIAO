@@ -35,6 +35,8 @@ struct Updater {
     download: RefCell<Option<Arc<AtomicBool>>>,
     /// 更新窗口里显示的是哪一版（下载、跳过、去网页用）
     shown: RefCell<Option<Manifest>>,
+    /// 本次下载校验的目标哈希（拉起安装包前再验一次防 TOCTOU）
+    downloading_sha256: RefCell<String>,
     timer: Timer,
 }
 
@@ -61,6 +63,7 @@ pub fn start(ui: &AppWindow, show: bool) {
         checking: Cell::new(false),
         download: RefCell::new(None),
         shown: RefCell::new(None),
+        downloading_sha256: RefCell::new(String::new()),
         timer: Timer::default(),
     });
     UPDATER.with(|u| *u.borrow_mut() = Some(updater.clone()));
@@ -290,6 +293,7 @@ impl Updater {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         *self.download.borrow_mut() = Some(cancel.clone());
+        *self.downloading_sha256.borrow_mut() = manifest.pc.sha256.trim().to_string();
         ui.set_update_stage(1);
         ui.set_update_progress(0.0);
         ui.set_update_progress_text("正在连接…".into());
@@ -335,6 +339,11 @@ impl Updater {
             Err(e) if e == update::CANCELLED => return ui.set_update_stage(0),
             Err(e) => return fail(format!("下载没成：{e}。可以重试，或者去网页上下载安装包。")),
         };
+        let expected_sha = self.downloading_sha256.borrow().clone();
+        if expected_sha.is_empty() || update::sha256_file(&installer).is_none_or(|h| !h.eq_ignore_ascii_case(&expected_sha)) {
+            let _ = std::fs::remove_file(&installer);
+            return fail("安装包指纹对不上，已删掉，请重试。".into());
+        }
         ui.set_update_stage(3);
         ui.set_update_progress(1.0);
         ui.set_update_progress_text("下载好了。蒜鸟会先关掉，装好以后自己打开。".into());

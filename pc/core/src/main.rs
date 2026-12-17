@@ -28,8 +28,8 @@ use std::time::{Duration, SystemTime};
 
 use suanniao_config as config;
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 fn main() {
@@ -54,43 +54,18 @@ fn main() {
     state::load_config_at_start();
     log!("蒜鸟后台 {} 启动（{}），{}", env!("CARGO_PKG_VERSION"), util::host_name(), util::memory());
 
-    // 蓝牙串口服务：电脑蓝牙关着时开不起来，每 10 秒再试一次（打开蓝牙以后不用重启后台）
-    std::thread::spawn(|| {
-        unsafe {
-            let _ = RoInitialize(RO_INIT_MULTITHREADED);
-        }
-        let mut logged = String::new();
-        loop {
-            match link::Server::start() {
-                Ok(server) => {
-                    log!("✅ 蓝牙串口服务已就绪，等手机连接");
-                    state::update_status(|s| s.bluetooth_error.clear());
-                    // 一直留着：服务随后台退出
-                    std::mem::forget(server);
-                    return;
-                }
-                Err(e) => {
-                    let message = e.message().to_string();
-                    if message != logged {
-                        log!("❌ 蓝牙服务启动失败：{message}（确认电脑蓝牙已打开），10 秒后再试");
-                        logged = message.clone();
-                    }
-                    state::update_status(|s| s.bluetooth_error = if message.is_empty() { "蓝牙服务开不起来".into() } else { message });
-                }
-            }
-            std::thread::sleep(Duration::from_secs(10));
-        }
-    });
+    // 蓝牙串口服务守护线程：启动失败自动重试，响应睡眠唤醒和蓝牙适配器开关自动重建
+    let _ = std::thread::Builder::new().name("bt-server".into()).spawn(link::run_bt_supervisor);
     state::update_status(|_| {});
     lan::start();
     std::thread::spawn(watch_config);
     std::thread::spawn(update::run);
     std::thread::spawn(clipsync::run);
-    // 状态文件：连发时攒着的改动每 200 毫秒写一次；平时每 5 秒刷新一次时间戳，主界面靠它判断后台还活着
+    // 状态文件：有攒着的改动每 200 毫秒批量落盘；无改动时不再无条件每 5 秒写盘（仅在主界面打开时每 10 秒刷新一次内存占用）
     std::thread::spawn(|| {
         for tick in 1u64.. {
             std::thread::sleep(Duration::from_millis(200));
-            if tick % 25 == 0 {
+            if tick % 50 == 0 && ui_running() {
                 state::update_status(|_| {});
             } else {
                 state::flush_status();
@@ -104,6 +79,18 @@ fn main() {
     clipboard::give_back_now(); // 刚粘贴完就退出：剪贴板原来的内容现在就放回去
     state::mark_stopped();
     log!("蒜鸟后台退出");
+}
+
+fn ui_running() -> bool {
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\SuanNIAO.UI")) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// 主界面改完配置会重写文件；看到修改时间变了就重新读取并推给手机。

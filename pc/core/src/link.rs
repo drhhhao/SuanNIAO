@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use suanniao_config::{self as config, HoldMode, Rect, Trigger};
@@ -29,8 +29,14 @@ use windows::Networking::Sockets::{
     SocketProtectionLevel, StreamSocket, StreamSocketListener, StreamSocketListenerConnectionReceivedEventArgs,
 };
 use windows::Storage::Streams::{Buffer, DataReader, DataWriter, InputStreamOptions};
+use windows::Win32::Devices::Bluetooth::{
+    BluetoothFindFirstRadio, BluetoothFindRadioClose, BluetoothGetRadioInfo, BluetoothIsConnectable, BLUETOOTH_FIND_RADIO_PARAMS,
+    BLUETOOTH_RADIO_INFO,
+};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
+#[cfg(debug_assertions)]
 use crate::util::preview;
 use crate::{actions, input, log, state, tray};
 
@@ -59,15 +65,60 @@ impl Kind {
     }
 }
 
-/// 一条连接：蓝牙的 StreamSocket，或者局域网的加密连接（带认证出来的手机编号）
+pub struct BtConn {
+    socket: StreamSocket,
+    write_lock: Mutex<()>,
+    writing_since: Mutex<Option<Instant>>,
+}
+
+struct WritingGuard<'a>(&'a Mutex<Option<Instant>>);
+
+impl Drop for WritingGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl BtConn {
+    fn new(socket: StreamSocket) -> Arc<Self> {
+        Arc::new(Self {
+            socket,
+            write_lock: Mutex::new(()),
+            writing_since: Mutex::new(None),
+        })
+    }
+
+    fn writing_timed_out(&self) -> bool {
+        self.writing_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(5))
+    }
+
+    fn write(&self, bytes: &[u8]) -> bool {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *self.writing_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let _writing = WritingGuard(&self.writing_since);
+        (|| -> Result<()> {
+            let output = self.socket.OutputStream()?;
+            let writer = DataWriter::new()?;
+            writer.WriteBytes(bytes)?;
+            output.WriteAsync(&writer.DetachBuffer()?)?.join()?;
+            Ok(())
+        })()
+        .is_ok()
+    }
+}
+
+/// 一条连接：蓝牙的 StreamSocket（带独立写锁和 5 秒写超时），或者局域网的加密连接（带认证出来的手机编号）
 #[derive(Clone)]
 pub enum Conn {
-    Bt(StreamSocket),
+    Bt(Arc<BtConn>),
     Lan { conn: suanniao_lan::SecureConn, phone: String },
 }
 
 impl Conn {
-    fn kind(&self) -> Kind {
+    pub fn kind(&self) -> Kind {
         match self {
             Conn::Bt(_) => Kind::Bt,
             Conn::Lan { .. } => Kind::Lan,
@@ -76,22 +127,15 @@ impl Conn {
 
     fn write(&self, bytes: &[u8]) -> bool {
         match self {
-            Conn::Bt(socket) => (|| -> Result<()> {
-                let output = socket.OutputStream()?;
-                let writer = DataWriter::new()?;
-                writer.WriteBytes(bytes)?;
-                output.WriteAsync(&writer.DetachBuffer()?)?.join()?;
-                Ok(())
-            })()
-            .is_ok(),
+            Conn::Bt(bt) => bt.write(bytes),
             Conn::Lan { conn, .. } => conn.write_all(bytes).is_ok(),
         }
     }
 
     fn close(&self) {
         match self {
-            Conn::Bt(socket) => {
-                let _ = socket.Close();
+            Conn::Bt(bt) => {
+                let _ = bt.socket.Close();
             }
             Conn::Lan { conn, .. } => conn.shutdown(),
         }
@@ -100,7 +144,8 @@ impl Conn {
     /// 蓝牙：对方的地址原样（「(c0:3c:59:12:34:56)」）；局域网：IP
     fn peer_raw(&self) -> String {
         match self {
-            Conn::Bt(socket) => socket
+            Conn::Bt(bt) => bt
+                .socket
                 .Information()
                 .and_then(|info| info.RemoteHostName())
                 .and_then(|host| host.RawName())
@@ -112,7 +157,8 @@ impl Conn {
 
     fn peer(&self) -> String {
         match self {
-            Conn::Bt(socket) => socket
+            Conn::Bt(bt) => bt
+                .socket
                 .Information()
                 .and_then(|info| info.RemoteHostName())
                 .and_then(|host| host.DisplayName())
@@ -133,13 +179,32 @@ struct Link {
 /// 连着的手机：每种连接最多一条，同一部手机的新连接顶掉同一种的旧连接；别的手机来连局域网会被拒（见 busy）
 static LINKS: Mutex<Vec<Link>> = Mutex::new(Vec::new());
 static NEXT_LINK: AtomicU64 = AtomicU64::new(1);
-/// 发给手机的消息都经过这把锁，保证一条一条地写
-static SEND: Mutex<()> = Mutex::new(());
 /// 直通按住的键：每个手机按键按下时按着的键（松开时照这个松，中途改了配置也不会松错）。
 /// 所有连接共用一份：按下走蓝牙、松开走局域网（中途换了连接）也能松开
 static HOLDS: Mutex<Option<HashMap<String, (Vec<u16>, u64)>>> = Mutex::new(None);
-/// 任意一条连接最近收到消息的时刻（看门狗：所有连接都没动静才松开按着的键）
+/// 任意一条连接最近收到消息的时刻（看门狗：所有连接都没动静才松开按着的键；蓝牙图片流控也参考它让步）
 static LAST_RX: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 最近 within 内是否刚收到过手机消息（蓝牙图片分块让步用）
+pub fn recent_rx(within: Duration) -> bool {
+    LAST_RX.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < within)
+}
+
+/// 当前首选的一条连接（局域网优先，其次蓝牙）
+pub fn active_conn() -> Option<Conn> {
+    preferred_all().into_iter().next()
+}
+
+/// 按给定连接发送一条 JSON 消息（每条连接有自己的写锁，互相不阻塞）
+pub fn send_on(conn: &Conn, value: &Value) -> bool {
+    let mut bytes = value.to_string().into_bytes();
+    bytes.push(b'\n');
+    let ok = conn.write(&bytes);
+    if !ok && conn.kind() == Kind::Lan {
+        conn.close();
+    }
+    ok
+}
 
 /// 发消息用的连接，按顺序：局域网优先（快），然后蓝牙
 fn preferred_all() -> Vec<Conn> {
@@ -190,8 +255,15 @@ pub fn drop_lan_phone(id: &str) {
 }
 
 pub struct Server {
-    _provider: RfcommServiceProvider,
-    _listener: StreamSocketListener,
+    provider: RfcommServiceProvider,
+    listener: StreamSocketListener,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.provider.StopAdvertising();
+        let _ = self.listener.Close();
+    }
 }
 
 impl Server {
@@ -203,7 +275,7 @@ impl Server {
             StreamSocketListenerConnectionReceivedEventArgs,
         >::new(|_listener, args| {
             let socket = args.ok()?.Socket()?;
-            std::thread::spawn(move || Session::run(Conn::Bt(socket)));
+            std::thread::spawn(move || Session::run(Conn::Bt(BtConn::new(socket))));
             Ok(())
         }))?;
         listener
@@ -220,13 +292,101 @@ impl Server {
         sdp.WriteString(&HSTRING::from(SERVICE_NAME))?;
         provider.SdpRawAttributes()?.Insert(0x100, &sdp.DetachBuffer()?)?;
         provider.StartAdvertising(&listener)?;
-        Ok(Self { _provider: provider, _listener: listener })
+        Ok(Self { provider, listener })
     }
 }
 
-/// 发一条消息给手机；没连着就丢掉。局域网写不出去（多半已经断了）就关掉它，改走蓝牙
+static BT_RESTART_LOCK: Mutex<Option<&'static str>> = Mutex::new(None);
+static BT_RESTART_WAKE: Condvar = Condvar::new();
+
+/// 请求蓝牙串口服务自检重启（例如系统从睡眠唤醒 WM_POWERBROADCAST）
+pub fn request_bt_restart(reason: &'static str) {
+    let mut guard = BT_RESTART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(reason);
+    BT_RESTART_WAKE.notify_all();
+}
+
+/// 检查当前是否有可用且可连接的蓝牙适配器，返回其地址作为指纹（开关蓝牙或热插拔适配器时会变化）
+fn bt_radio_signature() -> Option<u64> {
+    unsafe {
+        let params = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };
+        let mut radio = HANDLE::default();
+        let find = BluetoothFindFirstRadio(&params, &mut radio).ok()?;
+        let connectable = BluetoothIsConnectable(Some(radio)).as_bool();
+        let mut info = BLUETOOTH_RADIO_INFO { dwSize: std::mem::size_of::<BLUETOOTH_RADIO_INFO>() as u32, ..Default::default() };
+        let addr = if BluetoothGetRadioInfo(radio, &mut info) == ERROR_SUCCESS.0 {
+            info.address.Anonymous.ullLong
+        } else {
+            0
+        };
+        let _ = BluetoothFindRadioClose(find);
+        let _ = CloseHandle(radio);
+        connectable.then_some(addr)
+    }
+}
+
+fn wait_bt_restart(timeout: Duration) -> Option<&'static str> {
+    let guard = BT_RESTART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut guard, _) = BT_RESTART_WAKE.wait_timeout_while(guard, timeout, |r| r.is_none()).unwrap_or_else(|e| e.into_inner());
+    guard.take()
+}
+
+/// 蓝牙串口服务守护线程：启动失败自动重试；运行期间响应睡眠唤醒和蓝牙适配器开关/重启，自动重建 RFCOMM 广播
+pub fn run_bt_supervisor() {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let mut server: Option<Server> = None;
+    let mut last_radio: Option<u64> = None;
+    let mut logged = String::new();
+    loop {
+        if server.is_none() {
+            match Server::start() {
+                Ok(s) => {
+                    log!("✅ 蓝牙串口服务已就绪，等手机连接");
+                    state::update_status(|st| st.bluetooth_error.clear());
+                    logged.clear();
+                    last_radio = bt_radio_signature();
+                    server = Some(s);
+                }
+                Err(e) => {
+                    let message = e.message().to_string();
+                    if message != logged {
+                        log!("❌ 蓝牙服务启动失败：{message}（确认电脑蓝牙已打开），10 秒后再试");
+                        logged = message.clone();
+                    }
+                    state::update_status(|st| st.bluetooth_error = if message.is_empty() { "蓝牙服务开不起来".into() } else { message });
+                    let _ = wait_bt_restart(Duration::from_secs(10));
+                }
+            }
+            continue;
+        }
+        if let Some(reason) = wait_bt_restart(Duration::from_secs(5)) {
+            log!("🔄 {reason}，正在重建蓝牙串口服务…");
+            server = None;
+            // 给 Windows 蓝牙协议栈一点恢复时间
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        }
+        let cur_radio = bt_radio_signature();
+        if last_radio.is_some() && cur_radio.is_none() {
+            log!("🔵 检测到电脑蓝牙已关闭或不可用，暂停蓝牙串口服务等待恢复");
+            server = None;
+            last_radio = None;
+            state::update_status(|st| st.bluetooth_error = "电脑蓝牙已关闭".into());
+        } else if last_radio.is_some() && cur_radio != last_radio {
+            log!("🔵 检测到蓝牙适配器变更，正在重建蓝牙串口服务…");
+            server = None;
+            last_radio = cur_radio;
+        } else if last_radio.is_none() && cur_radio.is_some() {
+            last_radio = cur_radio;
+        }
+    }
+}
+
+/// 发一条消息给手机；没连着就丢掉。局域网写不出去（多半已经断了）就关掉它，改走蓝牙。
+/// 每条连接有独立写锁，蓝牙写超时或阻塞时不再卡住局域网连接。
 pub fn send_to_phone(value: &Value) -> bool {
-    let _guard = SEND.lock().unwrap();
     let mut bytes = value.to_string().into_bytes();
     bytes.push(b'\n');
     for conn in preferred_all() {
@@ -242,7 +402,6 @@ pub fn send_to_phone(value: &Value) -> bool {
 
 /// 回复走收到请求的那条连接（hello、pong、mem、layoutSaved）：另一条可能已经断了，而这条肯定刚收到过东西
 fn reply(conn: &Conn, value: &Value) -> bool {
-    let _guard = SEND.lock().unwrap();
     let mut bytes = value.to_string().into_bytes();
     bytes.push(b'\n');
     conn.write(&bytes)
@@ -273,15 +432,18 @@ fn push_config_on(via: Option<&Conn>) {
     }
 }
 
-/// 看门狗要用的状态：亮屏时这条局域网连接 5 秒收不到消息就断开它；所有连接 10 秒都没消息就松开按住的键。
+/// 看门狗要用的状态：亮屏时这条局域网连接 5 秒收不到消息就断开它；未完成 hello 的蓝牙连接 10 秒断开；所有连接 10 秒都没消息就松开按住的键。
 struct Watch {
     alive: bool,
     screen_on: bool,
+    promoted: bool,
+    started: Instant,
     last_rx: Instant,
     conn: Conn,
 }
 
 struct Session {
+    promoted: bool,
     moves: Vec<Instant>,
     stats_since: Instant,
     /// 正在按住连发的那个键：按下那一下在手机上的时刻（ts）和到这边的时刻，用来发现处理跟不上
@@ -303,6 +465,32 @@ struct Burst {
 /// 松手后也不会还在这边接着按
 const REPEAT_MAX_LAG_MS: f64 = 250.0;
 
+fn register_link(id: u64, conn: &Conn, phone: Option<String>) -> bool {
+    let kind = conn.kind();
+    let mut links = LINKS.lock().unwrap();
+    links.retain(|l| {
+        if l.conn.kind() == kind {
+            l.conn.close();
+            false
+        } else {
+            true
+        }
+    });
+    let first = links.is_empty();
+    links.push(Link { id, conn: conn.clone(), phone });
+    let codes = link_codes(&links);
+    drop(links);
+    input::reset_playout();
+    state::update_status(|s| {
+        s.connected = true;
+        if first {
+            s.since = config::now_secs();
+        }
+        s.links = codes;
+    });
+    first
+}
+
 impl Session {
     fn run(conn: Conn) {
         unsafe {
@@ -315,47 +503,34 @@ impl Session {
             Conn::Lan { phone, .. } => Some(phone.clone()),
             Conn::Bt(_) => None,
         };
-        let first = {
-            let mut links = LINKS.lock().unwrap();
+        let mut promoted = false;
+        if let Some(p) = &phone {
+            let links = LINKS.lock().unwrap();
             // 另一部绑定过的手机正连着：不顶掉它（两部手机在同一个 Wi-Fi 里会来回顶），告诉这部电脑忙
-            if let Some(p) = &phone {
-                if other_phone(&links, p, id) {
-                    drop(links);
-                    busy(&conn);
-                    log!("🚫 另一部手机正连着，拒绝了局域网连接：{peer}");
-                    return;
-                }
+            if other_phone(&links, p, id) {
+                drop(links);
+                busy(&conn);
+                log!("🚫 另一部手机正连着，拒绝了局域网连接：{peer}");
+                return;
             }
-            // 同一种连接只留一条：新连接顶掉旧的
-            links.retain(|l| {
-                if l.conn.kind() == kind {
-                    l.conn.close();
-                    false
-                } else {
-                    true
-                }
-            });
-            let first = links.is_empty();
-            links.push(Link { id, conn: conn.clone(), phone });
-            let codes = link_codes(&links);
-            state::update_status(|s| {
-                s.connected = true;
-                if first {
-                    s.since = config::now_secs();
-                }
-                s.links = codes;
-            });
-            first
-        };
-        log!("📱 手机已通过{}连接：{peer}{}", kind.name(), if first { "" } else { "（两种连接同时连着）" });
-        if kind == Kind::Lan {
+            drop(links);
+            let first = register_link(id, &conn, Some(p.clone()));
+            promoted = true;
+            log!("📱 手机已通过{}连接：{peer}{}", kind.name(), if first { "" } else { "（两种连接同时连着）" });
             crate::lan::refresh_status();
         }
 
         let started = Instant::now();
-        let watch = Arc::new(Mutex::new(Watch { alive: true, screen_on: true, last_rx: Instant::now(), conn: conn.clone() }));
+        let watch = Arc::new(Mutex::new(Watch {
+            alive: true,
+            screen_on: true,
+            promoted,
+            started,
+            last_rx: started,
+            conn: conn.clone(),
+        }));
         spawn_watchdog(watch.clone());
-        let result = Self::serve(&conn, &watch, id);
+        let result = Self::serve(&conn, &watch, id, promoted);
         watch.lock().unwrap().alive = false;
         conn.close();
 
@@ -371,6 +546,7 @@ impl Session {
         if LINKS.lock().unwrap().is_empty() {
             actions::cancel();
             release_everything();
+            input::reset_playout();
         }
         if was_listed {
             if left.is_empty() {
@@ -396,8 +572,9 @@ impl Session {
     }
 
     /// 一直读到断开，返回断开的原因
-    fn serve(conn: &Conn, watch: &Arc<Mutex<Watch>>, link: u64) -> String {
+    fn serve(conn: &Conn, watch: &Arc<Mutex<Watch>>, link: u64, promoted: bool) -> String {
         let mut session = Session {
+            promoted,
             moves: Vec::new(),
             stats_since: Instant::now(),
             burst: None,
@@ -408,6 +585,7 @@ impl Session {
             }),
         };
         let mut pending: Vec<u8> = Vec::new();
+        let mut discarding_line = false;
         let mut reader = match Reader::new(conn) {
             Ok(r) => r,
             Err(e) => return e,
@@ -419,7 +597,16 @@ impl Session {
                 Err(e) => return e,
             };
             crate::trace::event("rx", &[chunk.len() as f64]);
-            pending.extend_from_slice(&chunk);
+            if discarding_line {
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    discarding_line = false;
+                    pending.extend_from_slice(&chunk[pos + 1..]);
+                } else {
+                    continue;
+                }
+            } else {
+                pending.extend_from_slice(&chunk);
+            }
             while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = pending.drain(..=pos).collect();
                 let now = Instant::now();
@@ -430,7 +617,8 @@ impl Session {
                 }
             }
             if pending.len() > 1 << 20 {
-                pending.clear(); // 异常数据，丢掉，别撑爆内存
+                pending.clear();
+                discarding_line = true; // 一直丢弃直到下一个换行符，避免后续消息帧失步
             }
         }
     }
@@ -438,16 +626,23 @@ impl Session {
     /// 处理一条消息；返回 false = 这条连接该断开了（别的手机、扫码配对的口令不对）
     fn handle(&mut self, line: &[u8], watch: &Arc<Mutex<Watch>>, conn: &Conn, link: u64) -> bool {
         let Ok(msg) = serde_json::from_slice::<Value>(line) else {
+            #[cfg(debug_assertions)]
             log!("⚠ 看不懂的消息：{}", String::from_utf8_lossy(line));
+            #[cfg(not(debug_assertions))]
+            log!("⚠ 看不懂的消息（{} 字节）", line.len());
             return true;
         };
         let num = |k: &str| msg.get(k).and_then(Value::as_f64).unwrap_or(0.0);
         let text = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        if crate::trace::dry_run() && matches!(text("t").as_str(), "button" | "hold" | "key" | "text" | "layout" | "clip") {
+        let kind = text("t");
+        if !self.promoted && kind != "hello" {
+            return true;
+        }
+        if crate::trace::dry_run() && matches!(kind.as_str(), "button" | "hold" | "key" | "text" | "layout" | "clip") {
             crate::trace::event("skip", &[]);
             return true;
         }
-        match text("t").as_str() {
+        match kind.as_str() {
             "hello" => {
                 // 新版 App：device 是手机的蓝牙名（少爷的mi13），model 是型号；旧版 App 的 device 是「厂商 型号」
                 let device = text("device");
@@ -455,16 +650,14 @@ impl Session {
                 let app = text("app");
                 // 蓝牙连上来的手机扫码绑定过的话，hello 里带着它的编号：和局域网连着的不是同一部就拒掉
                 let lan_id = text("lan");
+                let phone = (!lan_id.is_empty()).then_some(lan_id.clone());
                 if !lan_id.is_empty() {
-                    let mut links = LINKS.lock().unwrap();
+                    let links = LINKS.lock().unwrap();
                     if other_phone(&links, &lan_id, link) {
                         drop(links);
                         busy(conn);
                         log!("🚫 另一部手机正用局域网连着，拒绝了 {device} 的蓝牙连接");
                         return false;
-                    }
-                    if let Some(l) = links.iter_mut().find(|l| l.id == link) {
-                        l.phone = Some(lan_id);
                     }
                 }
                 // 扫码蓝牙配对：带着二维码里的口令（btc）。刚配上却拿不出对的口令，配对已经删了，断开
@@ -478,7 +671,19 @@ impl Session {
                         None => {}
                     }
                 }
-                log!("🤝 {device}（{}App {app}）", if model.is_empty() { String::new() } else { format!("{model}，") });
+                if !self.promoted {
+                    let first = register_link(link, conn, phone);
+                    self.promoted = true;
+                    watch.lock().unwrap().promoted = true;
+                    log!("📱 手机已通过{}连接：{}{}（{}App {app}）",
+                        conn.kind().name(),
+                        conn.peer(),
+                        if first { "" } else { "（两种连接同时连着）" },
+                        if model.is_empty() { String::new() } else { format!("{model}，") }
+                    );
+                } else {
+                    log!("🤝 {device}（{}App {app}）", if model.is_empty() { String::new() } else { format!("{model}，") });
+                }
                 state::update_status(|s| {
                     s.device = device.clone();
                     s.phone_model = model.clone();
@@ -488,10 +693,10 @@ impl Session {
                     s.ack_at = 0;
                 });
                 tray::set_tooltip(&format!("蒜鸟 · 已连接 · {device}"));
-                // files：能收手机发来的文件（旧版电脑端没有，手机就不让发）
+                // files：能收手机发来的文件；textAck：能确认收到并输入完语音文字；textDel：支持 text 消息原子退格 del
                 reply(
                     conn,
-                    &json!({"t": "hello", "host": crate::util::host_name(), "app": env!("CARGO_PKG_VERSION"), "pc": crate::lan::pc_id(), "files": true}),
+                    &json!({"t": "hello", "host": crate::util::host_name(), "app": env!("CARGO_PKG_VERSION"), "pc": crate::lan::pc_id(), "files": true, "textAck": true, "textDel": true}),
                 );
                 push_config_on(Some(conn));
                 if let Some(info) = crate::lan::info() {
@@ -515,7 +720,7 @@ impl Session {
             "ping" => {
                 reply(conn, &json!({"t": "pong", "id": msg.get("id"), "ts": msg.get("ts")}));
             }
-            kind @ ("fileStart" | "filePart" | "fileEnd" | "fileCancel") => {
+            kind @ ("fileStart" | "filePart" | "fileEnd" | "fileCancel" | "fileSkip" | "batchDone") => {
                 if let Some(answer) = self.files.handle(kind, &msg) {
                     reply(conn, &answer);
                 }
@@ -583,9 +788,14 @@ impl Session {
             }
             "text" => {
                 let settings = state::config().settings;
+                let del = msg.get("del").and_then(Value::as_u64).unwrap_or(0).min(500) as usize;
                 let s = text("s");
                 let paste = msg.get("mode").and_then(Value::as_str).map(|m| m == "paste").unwrap_or(settings.voice.paste);
                 let enter = msg.get("enter").and_then(Value::as_bool).unwrap_or(settings.voice.enter_after);
+                if del > 0 {
+                    input::backspaces(del);
+                    state::record_backspaces(del);
+                }
                 if !s.is_empty() {
                     if paste { input::paste_text(&s) } else { input::type_text(&s) }
                 }
@@ -593,13 +803,31 @@ impl Session {
                     std::thread::sleep(Duration::from_millis(30));
                     input::key("enter", &[]);
                 }
-                log!(
-                    "⌨ {}{} {} 字：{}",
-                    if paste { "粘贴" } else { "逐字输入" },
-                    if enter { " + 回车" } else { "" },
-                    s.chars().count(),
-                    preview(&s)
-                );
+                if let Some(text_id) = msg.get("id") {
+                    reply(conn, &json!({"t": "textAck", "id": text_id}));
+                }
+                if !s.is_empty() || enter {
+                    let del_note = if del > 0 { format!("（退格 {del}）") } else { String::new() };
+                    #[cfg(debug_assertions)]
+                    log!(
+                        "⌨ {}{}{} {} 字：{}",
+                        if paste { "粘贴" } else { "逐字输入" },
+                        del_note,
+                        if enter { " + 回车" } else { "" },
+                        s.chars().count(),
+                        preview(&s)
+                    );
+                    #[cfg(not(debug_assertions))]
+                    log!(
+                        "⌨ {}{}{} {} 字",
+                        if paste { "粘贴" } else { "逐字输入" },
+                        del_note,
+                        if enter { " + 回车" } else { "" },
+                        s.chars().count()
+                    );
+                } else if del > 0 {
+                    log!("⌨ 退格 {del} 字");
+                }
                 state::record_text(&s);
             }
             "state" => {
@@ -799,8 +1027,8 @@ enum Reader {
 impl Reader {
     fn new(conn: &Conn) -> std::result::Result<Reader, String> {
         match conn {
-            Conn::Bt(socket) => Ok(Reader::Bt {
-                input: socket.InputStream().map_err(|e| e.message().to_string())?,
+            Conn::Bt(bt) => Ok(Reader::Bt {
+                input: bt.socket.InputStream().map_err(|e| e.message().to_string())?,
                 buffer: Buffer::Create(4096).map_err(|e| e.message().to_string())?,
             }),
             Conn::Lan { conn, .. } => Ok(Reader::Lan { conn: conn.clone(), buffer: vec![0u8; 16384] }),
@@ -870,6 +1098,18 @@ fn spawn_watchdog(watch: Arc<Mutex<Watch>>) {
         let state = watch.lock().unwrap();
         if !state.alive {
             return;
+        }
+        if !state.promoted && state.started.elapsed() > Duration::from_secs(10) {
+            log!("⏱ 蓝牙连接 10 秒没发 hello，断开");
+            state.conn.close();
+            return;
+        }
+        if let Conn::Bt(bt) = &state.conn {
+            if bt.writing_timed_out() {
+                log!("⏱ 蓝牙写数据超过 5 秒未完成，断开这条连接");
+                state.conn.close();
+                return;
+            }
         }
         if !state.screen_on {
             continue;

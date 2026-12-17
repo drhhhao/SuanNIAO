@@ -819,7 +819,33 @@ pub struct LanPhone {
     pub online: bool,
 }
 
-/// 主界面让后台做的局域网操作（写 lan-command.json，后台每半秒看一次）
+/// 主界面让后台做的局域网操作（经本地命名管道发送，不再明文落盘配对码）
+pub const LAN_PIPE: &str = r"\\.\pipe\SuanNIAO.LanControl";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum LanPipeReq {
+    OpenPair,
+    RenewPair,
+    ClosePair,
+    RemovePhone { id: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LanPipeResp {
+    pub ok: bool,
+    pub pc_id: String,
+    pub fingerprint: String,
+    pub port: u16,
+    pub addrs: Vec<String>,
+    pub bt_addr: String,
+    pub pair_code: String,
+    pub pair_expires: u64,
+    pub error: String,
+}
+
+/// 主界面让后台做的局域网操作（旧版 lan-command.json 结构保留用于兼容清理）
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LanCommand {
@@ -1086,10 +1112,7 @@ pub fn remember_good(text: &str) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = write_json(&path, text);
     // 只留最近几天的
     let mut autos: Vec<String> = std::fs::read_dir(&dir)
         .map(|entries| {
@@ -1148,16 +1171,99 @@ pub fn merge_configs_strict(base: &Config, mine: &Config, theirs: &Config) -> Op
     (!config.layout.pages.is_empty() && config.check_layout().is_ok()).then_some(config)
 }
 
-/// 先写临时文件再改名，后台不会读到写了一半的文件。
+/// 先写唯一临时文件再改名，并用跨进程互斥量串行化：主界面和后台同时写 config.json / status.json 不会撞车。
 pub fn save(config: &Config) -> std::io::Result<()> {
     write_json(&config_path(), &to_text(config))
 }
 
-pub fn write_json(path: &PathBuf, text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+struct FileLock {
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+    owned: bool,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> Self {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+        let key = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect::<String>();
+        let name = HSTRING::from(format!("Local\\SuanNIAO.Write.{key}"));
+        unsafe {
+            let handle = CreateMutexW(None, false, &name).ok();
+            let owned = match handle {
+                Some(h) => {
+                    let wait = WaitForSingleObject(h, 3000);
+                    wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED
+                }
+                None => false,
+            };
+            Self { handle, owned }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::ReleaseMutex;
+
+        if let Some(h) = self.handle {
+            unsafe {
+                if self.owned {
+                    let _ = ReleaseMutex(h);
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let name = format!("{stem}.{}.{nanos}.{seq}.tmp", std::process::id());
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+pub fn write_json(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let _lock = FileLock::acquire(path);
+    let tmp = unique_tmp_path(path);
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap())
 }
 
 pub fn read_status() -> Option<Status> {
@@ -1235,5 +1341,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copy.join("config.json")).unwrap(), "{}");
         assert_eq!(std::fs::read_to_string(copy.join("logs").join("core.log")).unwrap(), "log");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_write_json_never_races_or_leaves_tmp() {
+        let dir = std::env::temp_dir().join(format!("suanniao-writetest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let p = path.clone();
+                s.spawn(move || {
+                    for i in 0..20 {
+                        let body = format!("{{\"thread\":{t},\"iter\":{i}}}");
+                        write_json(&p, &body).unwrap();
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(val.get("thread").is_some() && val.get("iter").is_some());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,11 +17,12 @@ use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use suanniao_config as config;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{
     BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
@@ -46,8 +47,12 @@ const UPDATE_PUBLIC_KEY: [u8; 32] = [
 /// 最新一次发布的网页（latest.json 里没写发布页时，「去网页下载」打开这个）
 pub const RELEASES_PAGE: &str = "https://github.com/drhhhao/SuanNIAO/releases/latest";
 
-/// 测试用：环境变量 SUANNIAO_UPDATE_URL 换一个地址读 latest.json（比如本机起的 http 服务）
+/// 测试用：仅调试构建下读取环境变量 SUANNIAO_UPDATE_URL 换一个地址读 latest.json
+#[cfg(debug_assertions)]
 const URL_ENV: &str = "SUANNIAO_UPDATE_URL";
+const SCHEMA_SUPPORTED: u32 = 1;
+const MAX_INSTALLER_SIZE: u64 = 256 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 6;
 
 /// 用户取消下载时 download 返回的错误
 pub const CANCELLED: &str = "已取消";
@@ -150,39 +155,58 @@ pub fn load() -> State {
 
 /// 改 update.json，返回改完的。后台和主界面都会改：读、改、写整个过程用一个命名互斥量排队，免得互相盖掉
 pub fn update(change: impl FnOnce(&mut State)) -> State {
-    let _lock = Lock::take();
+    let lock = Lock::take();
     let mut state = load();
     change(&mut state);
+    if !lock.acquired() {
+        return state;
+    }
     let path = state_path();
     if let Ok(text) = serde_json::to_string_pretty(&state) {
         let _ = std::fs::create_dir_all(config::data_dir());
-        let tmp = path.with_extension("tmp");
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let tmp = config::data_dir().join(format!("update.{}.{}.tmp", std::process::id(), nanos));
         if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
     state
 }
 
-struct Lock(Option<HANDLE>);
+struct Lock {
+    handle: Option<HANDLE>,
+    owned: bool,
+}
 
 impl Lock {
     fn take() -> Self {
         unsafe {
             let handle = CreateMutexW(None, false, w!("Local\\SuanNIAO.Update")).ok();
-            if let Some(handle) = handle {
-                WaitForSingleObject(handle, 3000);
-            }
-            Self(handle)
+            let owned = match handle {
+                Some(h) => {
+                    let wait = WaitForSingleObject(h, 3000);
+                    wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED
+                }
+                None => false,
+            };
+            Self { handle, owned }
         }
+    }
+
+    fn acquired(&self) -> bool {
+        self.handle.is_none() || self.owned
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        if let Some(handle) = self.0 {
+        if let Some(handle) = self.handle {
             unsafe {
-                let _ = ReleaseMutex(handle);
+                if self.owned {
+                    let _ = ReleaseMutex(handle);
+                }
                 let _ = CloseHandle(handle);
             }
         }
@@ -220,25 +244,30 @@ pub fn check() -> Result<Manifest, String> {
 }
 
 fn test_url() -> Option<String> {
-    std::env::var(URL_ENV).ok().filter(|url| !url.trim().is_empty())
+    #[cfg(debug_assertions)]
+    {
+        return std::env::var(URL_ENV).ok().filter(|url| !url.trim().is_empty());
+    }
+    #[cfg(not(debug_assertions))]
+    None
 }
 
-/// 先读 Gitee 的（一定要有对得上的签名），读不到再读 GitHub 的；都没读到时说 GitHub 那边的原因
+/// 先读 Gitee 的，读不到再读 GitHub 的；正式版两边都必须有对得上的 Ed25519 签名
 fn fetch_manifest() -> Result<Manifest, String> {
     if let Some(url) = test_url() {
-        return fetch_from(&url, false);
+        return fetch_from(&url, false, true);
     }
-    fetch_from(GITEE_MANIFEST_URL, true).or_else(|_| fetch_from(MANIFEST_URL, false))
+    fetch_from(GITEE_MANIFEST_URL, true, false).or_else(|_| fetch_from(MANIFEST_URL, true, false))
 }
 
 /// 读一份 latest.json 和它的签名（同一个地址后面加 .sig）。need_signature：没有签名就不认
-fn fetch_from(url: &str, need_signature: bool) -> Result<Manifest, String> {
-    let body = match get_small(url)? {
+fn fetch_from(url: &str, need_signature: bool, test: bool) -> Result<Manifest, String> {
+    let body = match get_small(url, test)? {
         (200, body) => body,
         (404, _) => return Err("发布页上还没有版本信息".into()),
         (status, _) => return Err(format!("服务器返回 {status}")),
     };
-    match get_small(&format!("{url}.sig"))? {
+    match get_small(&format!("{url}.sig"), test)? {
         (200, signature) => {
             if !signed(&UPDATE_PUBLIC_KEY, &body, &signature) {
                 return Err("版本信息的签名对不上，没用它".into());
@@ -248,22 +277,33 @@ fn fetch_from(url: &str, need_signature: bool) -> Result<Manifest, String> {
         (status, _) => return Err(format!("读不到版本信息的签名（服务器返回 {status}）")),
     }
     let mut manifest: Manifest = serde_json::from_slice(&body).map_err(|_| "版本信息看不懂".to_string())?;
-    // 只认 https 的下载地址；测试时换了地址才认本机的 http
-    let test = test_url().is_some();
-    let url_ok = |url: &str| url.starts_with("https://") || (test && url.starts_with("http://"));
-    if manifest.pc.version.trim().is_empty() || !url_ok(&manifest.pc.url) || manifest.pc.sha256.trim().len() != 64 {
+    if manifest.schema > SCHEMA_SUPPORTED {
+        return Err("版本信息是新格式，请去网页下载".into());
+    }
+    if manifest.schema < 1 {
+        return Err("版本信息看不懂".into());
+    }
+    if manifest.pc.version.trim().is_empty()
+        || !allowed_url(&manifest.pc.url, test)
+        || manifest.pc.size == 0
+        || manifest.pc.size > MAX_INSTALLER_SIZE
+        || manifest.pc.sha256.trim().len() != 64
+        || !manifest.pc.sha256.trim().bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err("版本信息不完整".into());
     }
-    let mirror_ok = manifest.mirror.starts_with(MIRROR_PREFIX) || (test && url_ok(&manifest.mirror));
-    if !mirror_ok || !manifest.mirror.ends_with('/') {
+    let mirror_ok = (manifest.mirror.starts_with(MIRROR_PREFIX) || (test && allowed_url(&manifest.mirror, true)))
+        && manifest.mirror.ends_with('/')
+        && allowed_url(&manifest.mirror, test);
+    if !mirror_ok {
         manifest.mirror.clear();
     }
     Ok(manifest)
 }
 
 /// GET 一个小文件（版本信息、签名，最多 1 MB），返回状态码和内容
-fn get_small(url: &str) -> Result<(u32, Vec<u8>), String> {
-    let mut response = Response::get(url, true)?;
+fn get_small(url: &str, test: bool) -> Result<(u32, Vec<u8>), String> {
+    let mut response = Response::get(url, true, test)?;
     let status = response.status;
     let body = if status == 200 { response.read_to_end(1 << 20)? } else { Vec::new() };
     Ok((status, body))
@@ -274,9 +314,9 @@ fn signed(key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(message, signature).is_ok()
 }
 
-/// 下载的安装包放在哪个文件夹：临时文件夹里的 SuanNIAO-update（装完就没用了，主界面过一会儿删掉）
+/// 下载的安装包放在用户应用数据文件夹下的 update（不再放公共 TEMP，避免跨用户目录劫持）
 pub fn download_dir() -> PathBuf {
-    std::env::temp_dir().join("SuanNIAO-update")
+    config::data_dir().join("update")
 }
 
 /// 安装包下载到哪：download_dir 里的同名文件
@@ -297,6 +337,7 @@ pub fn download(asset: &Asset, mirror: &str, dest: &Path, cancel: &AtomicBool, m
         std::fs::create_dir_all(dir).map_err(|e| format!("建不了下载文件夹：{e}"))?;
     }
     let part = dest.with_extension("part");
+    let test = test_url().is_some();
     let mut sources = Vec::new();
     if !mirror.is_empty() && !asset.file.is_empty() {
         sources.push(format!("{mirror}{}", asset.file));
@@ -304,7 +345,11 @@ pub fn download(asset: &Asset, mirror: &str, dest: &Path, cancel: &AtomicBool, m
     sources.push(asset.url.clone());
     let mut result = Err(String::new());
     for url in &sources {
-        result = fetch_to(url, asset, &part, cancel, &mut progress)
+        if !allowed_url(url, test) {
+            result = Err("下载地址不在允许的域名上".into());
+            continue;
+        }
+        result = fetch_to(url, asset, &part, test, cancel, &mut progress)
             .and_then(|()| std::fs::rename(&part, dest).map_err(|e| format!("存不了下载的文件：{e}")));
         if result.is_err() {
             let _ = std::fs::remove_file(&part);
@@ -316,12 +361,16 @@ pub fn download(asset: &Asset, mirror: &str, dest: &Path, cancel: &AtomicBool, m
     result
 }
 
-fn fetch_to(url: &str, asset: &Asset, part: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
-    let mut response = Response::get(url, false)?;
+fn fetch_to(url: &str, asset: &Asset, part: &Path, test: bool, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.into());
+    }
+    let mut response = Response::get(url, false, test)?;
     if response.status != 200 {
         return Err(format!("服务器返回 {}", response.status));
     }
     let total = if asset.size > 0 { asset.size } else { response.length.unwrap_or(0) };
+    let max_bytes = if asset.size > 0 { asset.size } else { MAX_INSTALLER_SIZE };
     let mut file = std::fs::File::create(part).map_err(|e| format!("存不了下载的文件：{e}"))?;
     let mut hash = Sha256::new()?;
     let mut buffer = vec![0u8; 64 * 1024];
@@ -335,8 +384,11 @@ fn fetch_to(url: &str, asset: &Asset, part: &Path, cancel: &AtomicBool, progress
         if n == 0 {
             break;
         }
+        if done + (n as u64) > max_bytes {
+            return Err("下载的文件比发布说明里写的更大，已中止".into());
+        }
         file.write_all(&buffer[..n]).map_err(|e| format!("存不了下载的文件：{e}"))?;
-        hash.update(&buffer[..n]);
+        hash.update(&buffer[..n])?;
         done += n as u64;
         progress(done, total);
     }
@@ -344,7 +396,7 @@ fn fetch_to(url: &str, asset: &Asset, part: &Path, cancel: &AtomicBool, progress
     if asset.size > 0 && done != asset.size {
         return Err(format!("文件没下完整（{done} / {} 字节）", asset.size));
     }
-    if !hash.finish().eq_ignore_ascii_case(asset.sha256.trim()) {
+    if !hash.finish()?.eq_ignore_ascii_case(asset.sha256.trim()) {
         return Err("下载的文件和发布的对不上，没有安装".into());
     }
     Ok(())
@@ -360,9 +412,9 @@ pub fn sha256_file(path: &Path) -> Option<String> {
         if n == 0 {
             break;
         }
-        hash.update(&buffer[..n]);
+        hash.update(&buffer[..n]).ok()?;
     }
-    Some(hash.finish())
+    hash.finish().ok()
 }
 
 /// SHA-256（系统自带的 BCrypt）
@@ -378,18 +430,21 @@ impl Sha256 {
         Ok(Self(handle))
     }
 
-    fn update(&mut self, data: &[u8]) {
-        unsafe {
-            let _ = BCryptHashData(self.0, data, 0);
+    fn update(&mut self, data: &[u8]) -> Result<(), String> {
+        let status = unsafe { BCryptHashData(self.0, data, 0) };
+        if status.0 < 0 {
+            return Err(format!("算不了文件指纹（{:#x}）", status.0));
         }
+        Ok(())
     }
 
-    fn finish(self) -> String {
+    fn finish(self) -> Result<String, String> {
         let mut digest = [0u8; 32];
-        unsafe {
-            let _ = BCryptFinishHash(self.0, &mut digest, 0);
+        let status = unsafe { BCryptFinishHash(self.0, &mut digest, 0) };
+        if status.0 < 0 {
+            return Err(format!("算不了文件指纹（{:#x}）", status.0));
         }
-        digest.iter().map(|b| format!("{b:02x}")).collect()
+        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -402,6 +457,7 @@ impl Drop for Sha256 {
 }
 
 /// 拆开的网址：http(s)://主机[:端口]/路径
+#[derive(Clone, Debug, PartialEq)]
 struct Target {
     secure: bool,
     host: String,
@@ -411,22 +467,100 @@ struct Target {
 
 impl Target {
     fn parse(url: &str) -> Result<Self, String> {
+        let trimmed = url.trim();
         let bad = || format!("网址不对：{url}");
-        let (secure, rest) = match url.trim().split_once("://") {
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(bad());
+        }
+        let (secure, rest) = match trimmed.split_once("://") {
             Some(("https", rest)) => (true, rest),
             Some(("http", rest)) => (false, rest),
             _ => return Err(bad()),
         };
-        let (authority, path) = rest.find('/').map_or((rest, "/"), |i| rest.split_at(i));
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) => (host, port.parse().map_err(|_| bad())?),
-            None => (authority, if secure { 443 } else { 80 }),
-        };
-        if host.is_empty() {
+        let split_at = rest.find(['/', '?', '#']);
+        let (authority, tail) = split_at.map_or((rest, "/"), |i| {
+            if rest.as_bytes()[i] == b'/' {
+                rest.split_at(i)
+            } else {
+                (&rest[..i], &rest[i..])
+            }
+        });
+        let path = if tail.starts_with('/') { tail.to_string() } else { format!("/{tail}") };
+        if authority.is_empty() || authority.contains('@') {
             return Err(bad());
         }
-        Ok(Self { secure, host: host.into(), port, path: path.into() })
+        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+            let Some((v6, after_close)) = after_open.split_once(']') else { return Err(bad()) };
+            if v6.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(bad());
+            }
+            if after_close.is_empty() {
+                (v6, if secure { 443 } else { 80 })
+            } else if let Some(port_str) = after_close.strip_prefix(':') {
+                (v6, port_str.parse().map_err(|_| bad())?)
+            } else {
+                return Err(bad());
+            }
+        } else {
+            let (h, p) = if let Some((h, p)) = authority.rsplit_once(':') {
+                (h, p.parse().map_err(|_| bad())?)
+            } else {
+                (authority, if secure { 443 } else { 80 })
+            };
+            if h.is_empty() || h.contains([':', '[', ']']) {
+                return Err(bad());
+            }
+            (h, p)
+        };
+        Ok(Self { secure, host: host.into(), port, path })
     }
+
+    fn base_origin(&self) -> String {
+        let default_port = if self.secure { 443 } else { 80 };
+        let scheme = if self.secure { "https" } else { "http" };
+        let host_fmt = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        if self.port == default_port {
+            format!("{scheme}://{host_fmt}")
+        } else {
+            format!("{scheme}://{host_fmt}:{}", self.port)
+        }
+    }
+
+    fn resolve(&self, location: &str) -> Result<String, String> {
+        let loc = location.trim();
+        if loc.is_empty() {
+            return Err("跳转地址为空".into());
+        }
+        if loc.contains("://") {
+            return Ok(loc.to_string());
+        }
+        if let Some(rest) = loc.strip_prefix("//") {
+            let scheme = if self.secure { "https" } else { "http" };
+            return Ok(format!("{scheme}://{rest}"));
+        }
+        if loc.starts_with('/') {
+            return Ok(format!("{}{loc}", self.base_origin()));
+        }
+        let dir = self.path.rsplit_once('/').map_or("/", |(prefix, _)| prefix);
+        let dir = if dir.is_empty() { "/" } else { dir };
+        Ok(format!("{}{dir}/{loc}", self.base_origin()))
+    }
+}
+
+/// 检查下载地址是否允许：正式版只放行 https 的 GitHub / Gitee 域，测试地址仅在 debug 放行
+pub fn allowed_url(url: &str, test: bool) -> bool {
+    let Ok(target) = Target::parse(url) else { return false };
+    if test {
+        return true;
+    }
+    if !target.secure {
+        return false;
+    }
+    let host = target.host.to_ascii_lowercase();
+    host == "github.com"
+        || (host.ends_with(".githubusercontent.com") && host.len() > ".githubusercontent.com".len())
+        || host == "gitee.com"
+        || (host.ends_with(".gitee.com") && host.len() > ".gitee.com".len())
 }
 
 /// WinHTTP 的句柄，用完关掉
@@ -460,13 +594,29 @@ struct Response {
 }
 
 impl Response {
-    /// 发 GET 请求，等到回应头。会跟着跳转走（GitHub 的下载地址要跳两次），代理用系统的设置。
-    /// fresh：不要缓存（读版本信息时用，免得代理给一份旧的）
-    fn get(url: &str, fresh: bool) -> Result<Self, String> {
-        let target = Target::parse(url)?;
+    /// 发 GET 请求，手动跟随最多 6 次跳转，每一跳都校对域名和协议。
+    fn get(url: &str, fresh: bool, test: bool) -> Result<Self, String> {
+        let mut current = url.to_string();
+        for _ in 0..MAX_REDIRECTS {
+            if !allowed_url(&current, test) {
+                return Err("下载地址不在 GitHub 或 Gitee 上，已拦截".into());
+            }
+            let target = Target::parse(&current)?;
+            let resp = Self::single_get(&target, fresh)?;
+            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                let loc = query_location(resp.request.0)?;
+                current = target.resolve(&loc)?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err("跳转次数太多，已中止".into())
+    }
+
+    fn single_get(target: &Target, fresh: bool) -> Result<Self, String> {
         unsafe {
             let session = Internet::new(WinHttpOpen(w!("SuanNIAO"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
-            let _ = WinHttpSetTimeouts(session.0, 10_000, 15_000, 30_000, 30_000);
+            let _ = WinHttpSetTimeouts(session.0, 10_000, 15_000, 15_000, 15_000);
             let connect = Internet::new(WinHttpConnect(session.0, &HSTRING::from(target.host.as_str()), target.port, 0))?;
             let mut flags = if target.secure { WINHTTP_FLAG_SECURE.0 } else { 0 };
             if fresh {
@@ -481,6 +631,12 @@ impl Response {
                 std::ptr::null(),
                 WINHTTP_OPEN_REQUEST_FLAGS(flags),
             ))?;
+            let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            let _ = WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&policy.to_ne_bytes()),
+            );
             WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(net_error)?;
             WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(net_error)?;
             let mut status = 0u32;
@@ -533,6 +689,28 @@ impl Response {
     }
 }
 
+fn query_location(request: *mut c_void) -> Result<String, String> {
+    let mut bytes = 0u32;
+    unsafe {
+        let _ = WinHttpQueryHeaders(request, WINHTTP_QUERY_LOCATION, PCWSTR::null(), None, &mut bytes, std::ptr::null_mut());
+        if bytes == 0 {
+            return Err("跳转没有目标地址".into());
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(buf.as_mut_ptr() as *mut c_void),
+            &mut bytes,
+            std::ptr::null_mut(),
+        )
+        .map_err(net_error)?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or((bytes as usize) / 2);
+        Ok(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
 fn net_error(e: windows::core::Error) -> String {
     describe((e.code().0 as u32) & 0xFFFF)
 }
@@ -571,17 +749,27 @@ mod tests {
         assert!(t.secure && t.host == "github.com" && t.port == 443 && t.path == "/drhhhao/SuanNIAO/releases/latest/download/latest.json");
         let t = Target::parse("http://127.0.0.1:8765/latest.json").unwrap();
         assert!(!t.secure && t.host == "127.0.0.1" && t.port == 8765 && t.path == "/latest.json");
+        let t = Target::parse("http://[::1]:8765/latest.json").unwrap();
+        assert!(!t.secure && t.host == "::1" && t.port == 8765 && t.path == "/latest.json");
         let t = Target::parse("https://example.com").unwrap();
         assert!(t.port == 443 && t.path == "/");
         assert!(Target::parse("ftp://example.com/x").is_err());
         assert!(Target::parse("https://:80/x").is_err());
+        assert!(Target::parse("https://user@github.com/x").is_err());
+        assert!(allowed_url("https://github.com/drhhhao/SuanNIAO/releases/latest/download/latest.json", false));
+        assert!(allowed_url("https://objects.githubusercontent.com/a/b", false));
+        assert!(allowed_url("https://foruda.gitee.com/file", false));
+        assert!(!allowed_url("http://github.com/x", false));
+        assert!(!allowed_url("https://evilgithub.com/x", false));
+        assert!(!allowed_url("https://evil.com/x", false));
+        assert!(allowed_url("http://127.0.0.1:8765/x", true));
     }
 
     #[test]
     fn sha256() {
         let mut hash = Sha256::new().unwrap();
-        hash.update(b"abc");
-        assert_eq!(hash.finish(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        hash.update(b"abc").unwrap();
+        assert_eq!(hash.finish().unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]

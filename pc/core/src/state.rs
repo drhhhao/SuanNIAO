@@ -173,13 +173,13 @@ pub fn record_button(id: &str, title: String, detail: String, repeat: Option<u64
 /// 边说边打会一小段一小段地发：3 秒内接着来的算同一句，合成一条
 const VOICE_MERGE_SECS: u64 = 3;
 
-/// 记一段语音文字
+/// 记一段语音文字（走批量落盘，避免边说边打频繁同步写盘）
 pub fn record_text(text: &str) {
     let chars = text.chars().count() as u32;
     if chars == 0 {
         return;
     }
-    update_status(|s| {
+    update_status_soon(|s| {
         roll_day(s);
         s.voice_chars += chars;
         let now = config::now_secs();
@@ -199,18 +199,35 @@ pub fn record_text(text: &str) {
     });
 }
 
-/// 边说边打时识别结果改了，手机先发退格删掉旧字：刚说的那句也跟着删
-pub fn record_backspace() {
-    update_status(|s| {
+/// 边说边打时识别结果改了，手机发退格删掉旧字：刚说的那句也跟着删（走批量落盘）
+pub fn record_backspaces(count: usize) {
+    if count == 0 {
+        return;
+    }
+    update_status_soon(|s| {
         let now = config::now_secs();
         if let Some(last) = s.recent.first_mut() {
-            if last.kind == "voice" && now.saturating_sub(last.at) <= VOICE_MERGE_SECS && last.detail.pop().is_some() {
-                last.at = now;
-                last.title = format!("语音 · {} 字", last.detail.chars().count());
-                s.voice_chars = s.voice_chars.saturating_sub(1);
+            if last.kind == "voice" && now.saturating_sub(last.at) <= VOICE_MERGE_SECS {
+                let mut popped = 0u32;
+                for _ in 0..count {
+                    if last.detail.pop().is_some() {
+                        popped += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if popped > 0 {
+                    last.at = now;
+                    last.title = format!("语音 · {} 字", last.detail.chars().count());
+                    s.voice_chars = s.voice_chars.saturating_sub(popped);
+                }
             }
         }
     });
+}
+
+pub fn record_backspace() {
+    record_backspaces(1);
 }
 
 /// 手机上调好的布局：以文件里现在的配置为准（主界面可能刚改过、这边还没读到），改好位置写回文件。

@@ -119,7 +119,8 @@ pub fn host_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
 }
 
-/// 日志里显示的文字预览，太长就截断。
+/// 日志里显示的文字预览，太长就截断（仅调试构建用于输出明文预览）。
+#[cfg(debug_assertions)]
 pub fn preview(text: &str) -> String {
     let shown: String = text.chars().take(40).collect();
     if text.chars().count() > 40 { format!("{shown}…") } else { shown }

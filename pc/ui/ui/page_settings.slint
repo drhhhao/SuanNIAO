@@ -1,0 +1,840 @@
+import { AboutSlint } from "std-widgets.slint";
+import { Fmt, LanPhoneRow, Theme } from "./types.slint";
+import { Card, CardHead, Chip, GhostButton, GroupLabel, MenuButton, Muted, Page, PageHead, PrimaryButton, Segmented, SettingRow, SliderBar, Stepper, Toggle, WrapText } from "./widgets.slint";
+
+// 带滑块的一行：数值带单位（decimals 是 1 就保留一位小数）
+component SliderRow inherits SettingRow {
+    in-out property <float> value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <string> unit;
+    in property <int> decimals: 1;
+    callback changed();
+    VerticalLayout {
+        alignment: center;
+        SliderBar {
+            minimum: root.minimum;
+            maximum: root.maximum;
+            value <=> root.value;
+            changed => {
+                root.changed();
+            }
+        }
+    }
+    Text {
+        width: 44px;
+        text: (root.decimals == 1 ? Fmt.one(root.value) : "" + Math.round(root.value)) + root.unit;
+        color: Theme.fg2;
+        font-size: 12.5px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+// 卡片标题右边的「恢复默认」
+component ResetButton inherits Rectangle {
+    callback clicked();
+    height: 26px;
+    width: reset-text.preferred-width + 18px;
+    border-radius: 7px;
+    background: reset-area.has-hover ? Theme.hover : transparent;
+    animate background { duration: 150ms; }
+    reset-text := Text {
+        x: 9px;
+        height: parent.height;
+        text: "恢复默认";
+        color: reset-area.has-hover ? Theme.fg : Theme.mut;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+    reset-area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component SettingsPage inherits Page {
+    in-out property <float> sensitivity;
+    in-out property <float> acceleration;
+    in-out property <float> scroll-speed;
+    in-out property <bool> natural-scroll;
+    in-out property <bool> smoothing;
+    in-out property <bool> auto-send;
+    in-out property <float> send-delay;
+    in-out property <bool> enter-after;
+    in-out property <int> input-mode;
+    in-out property <bool> clip-sync;
+    // 手机发来的文件：存到哪个文件夹、收到后放不放进剪贴板
+    in property <string> receive-folder;
+    in-out property <bool> receive-clip;
+    in-out property <int> double-click-ms;
+    in-out property <int> long-press-ms;
+    in-out property <int> repeat-delay-ms;
+    in-out property <int> repeat-interval-ms;
+    in-out property <int> long-repeat-delay-ms;
+    in-out property <int> long-repeat-interval-ms;
+    in-out property <float> cursor-acceleration;
+    in-out property <bool> autostart;
+    in property <bool> core-running;
+    in property <string> folder;
+    // 布局里有没有语音输入框（只对它生效的两项没有时淡一点）
+    in property <bool> has-voice-box;
+    callback changed();
+    // 恢复默认：0 触控板 1 语音输入 2 按键判定
+    callback reset(int);
+    callback autostart-changed(bool);
+    callback open-folder();
+    callback export-backup();
+    callback import-config();
+    // 导入遥控器映射：0 从本机读取 1 选择文件
+    callback import-remote(int);
+    callback open-logs();
+    callback open-receive-folder();
+    callback pick-receive-folder();
+    // 局域网连接：扫码绑定过的手机、开不起来的原因；显示二维码、解除绑定
+    in property <[LanPhoneRow]> lan-phones;
+    in property <string> lan-error;
+    callback lan-pair();
+    callback lan-remove(string);
+    VerticalLayout {
+        alignment: start;
+        spacing: 16px;
+        PageHead {
+            title: "设置";
+            note: "改完立即生效，可以撤销";
+        }
+        HorizontalLayout {
+            spacing: 16px;
+            VerticalLayout {
+                spacing: 16px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                alignment: start;
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "触控板";
+                            icon: @image-url("../icons/pad.svg");
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ResetButton {
+                                    clicked => {
+                                        root.reset(0);
+                                    }
+                                }
+                            }
+                        }
+                        SliderRow {
+                            label: "指针速度";
+                            minimum: 0.5;
+                            maximum: 6;
+                            unit: "×";
+                            value <=> root.sensitivity;
+                            changed => {
+                                root.changed();
+                            }
+                        }
+                        SliderRow {
+                            label: "指针加速";
+                            note: "划得越快走得越远";
+                            minimum: 0;
+                            maximum: 3;
+                            unit: "";
+                            value <=> root.acceleration;
+                            changed => {
+                                root.changed();
+                            }
+                        }
+                        SliderRow {
+                            label: "滚动速度";
+                            minimum: 0.2;
+                            maximum: 4;
+                            unit: "×";
+                            value <=> root.scroll-speed;
+                            changed => {
+                                root.changed();
+                            }
+                        }
+                        SettingRow {
+                            label: "自然滚动";
+                            note: "内容跟着手指走";
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    checked <=> root.natural-scroll;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "指针平滑";
+                            note: "更连贯，多约 10 毫秒延迟";
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    checked <=> root.smoothing;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "语音输入";
+                            icon: @image-url("../icons/mic.svg");
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ResetButton {
+                                    clicked => {
+                                        root.reset(1);
+                                    }
+                                }
+                            }
+                        }
+                        GroupLabel {
+                            text: "语音按钮和语音输入框";
+                        }
+                        SettingRow {
+                            label: "文字上屏方式";
+                            note: "终端里用剪贴板更稳";
+                            VerticalLayout {
+                                alignment: center;
+                                Segmented {
+                                    options: ["逐字", "剪贴板"];
+                                    segment-width: 64px;
+                                    current: root.input-mode;
+                                    picked(i) => {
+                                        root.input-mode = i;
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "发送后自动按回车";
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    checked <=> root.enter-after;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        GroupLabel {
+                            text: "只对语音输入框";
+                            note: root.has-voice-box ? "" : "布局里还没有语音输入框";
+                        }
+                        SettingRow {
+                            label: "说完自动发送";
+                            note: "停顿一下就自动发出";
+                            dim: !root.has-voice-box;
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    checked <=> root.auto-send;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "停多久算说完";
+                            dim: !root.has-voice-box || !root.auto-send;
+                            VerticalLayout {
+                                alignment: center;
+                                Stepper {
+                                    text: Fmt.one(root.send-delay) + " 秒";
+                                    minus => {
+                                        root.send-delay = Math.max(0.3, Math.round(root.send-delay * 10 - 1) / 10);
+                                        root.changed();
+                                    }
+                                    plus => {
+                                        root.send-delay = Math.min(3, Math.round(root.send-delay * 10 + 1) / 10);
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "剪贴板";
+                            icon: @image-url("../icons/paste.svg");
+                        }
+                        SettingRow {
+                            label: "和手机同步剪贴板";
+                            note: "一边复制，另一边就能粘贴";
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    checked <=> root.clip-sync;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "接收文件";
+                            icon: @image-url("../icons/download.svg");
+                        }
+                        SettingRow {
+                            label: "保存到";
+                            note: root.receive-folder;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    GhostButton {
+                                        small: true;
+                                        text: "打开";
+                                        has-icon: true;
+                                        icon: @image-url("../icons/folder.svg");
+                                        clicked => {
+                                            root.open-receive-folder();
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    GhostButton {
+                                        small: true;
+                                        text: "更改…";
+                                        clicked => {
+                                            root.pick-receive-folder();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "收到后放进剪贴板";
+                            note: "图片直接粘进对话框";
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    checked <=> root.receive-clip;
+                                    toggled => {
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "扫码连接";
+                            icon: @image-url("../icons/globe.svg");
+                        }
+                        SettingRow {
+                            label: "扫码连接手机";
+                            note: "蓝牙配对、局域网绑定都扫这一个码";
+                            VerticalLayout {
+                                alignment: center;
+                                PrimaryButton {
+                                    text: "显示二维码";
+                                    clicked => {
+                                        root.lan-pair();
+                                    }
+                                }
+                            }
+                        }
+                        for phone in root.lan-phones: SettingRow {
+                            label: phone.name;
+                            note: phone.detail;
+                            VerticalLayout {
+                                alignment: center;
+                                GhostButton {
+                                    small: true;
+                                    text: "解除绑定";
+                                    clicked => {
+                                        root.lan-remove(phone.id);
+                                    }
+                                }
+                            }
+                        }
+                        if root.lan-error != "": HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-bottom: 12px;
+                            WrapText {
+                                text: root.lan-error;
+                                color: Theme.red;
+                                font-size: 11.5px;
+                            }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 16px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                alignment: start;
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "按键判定";
+                            icon: @image-url("../icons/kbd.svg");
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ResetButton {
+                                    clicked => {
+                                        root.reset(2);
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "双击间隔";
+                            note: "两下间隔在这以内算双击";
+                            VerticalLayout {
+                                alignment: center;
+                                Stepper {
+                                    text: root.double-click-ms + " 毫秒";
+                                    minus => {
+                                        root.double-click-ms = Math.max(150, root.double-click-ms - 50);
+                                        root.changed();
+                                    }
+                                    plus => {
+                                        root.double-click-ms = Math.min(800, root.double-click-ms + 50);
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "长按时间";
+                            note: "按住这么久算长按";
+                            VerticalLayout {
+                                alignment: center;
+                                Stepper {
+                                    text: root.long-press-ms + " 毫秒";
+                                    minus => {
+                                        root.long-press-ms = Math.max(250, root.long-press-ms - 50);
+                                        root.changed();
+                                    }
+                                    plus => {
+                                        root.long-press-ms = Math.min(2000, root.long-press-ms + 50);
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "连发延迟";
+                            note: "按住多久开始连发";
+                            VerticalLayout {
+                                alignment: center;
+                                Stepper {
+                                    text: root.repeat-delay-ms + " 毫秒";
+                                    minus => {
+                                        root.repeat-delay-ms = Math.max(150, root.repeat-delay-ms - 50);
+                                        root.changed();
+                                    }
+                                    plus => {
+                                        root.repeat-delay-ms = Math.min(1000, root.repeat-delay-ms + 50);
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "连发间隔";
+                            note: "每秒约 " + Math.round(1000 / Math.max(1, root.repeat-interval-ms)) + " 次";
+                            VerticalLayout {
+                                alignment: center;
+                                Stepper {
+                                    text: root.repeat-interval-ms + " 毫秒";
+                                    minus => {
+                                        root.repeat-interval-ms = Math.max(20, root.repeat-interval-ms - 10);
+                                        root.changed();
+                                    }
+                                    plus => {
+                                        root.repeat-interval-ms = Math.min(200, root.repeat-interval-ms + 10);
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "重复长按：第二次";
+                            note: "离第一次多久";
+                            VerticalLayout {
+                                alignment: center;
+                                Stepper {
+                                    text: root.long-repeat-delay-ms + " 毫秒";
+                                    minus => {
+                                        root.long-repeat-delay-ms = Math.max(100, root.long-repeat-delay-ms - 50);
+                                        root.changed();
+                                    }
+                                    plus => {
+                                        root.long-repeat-delay-ms = Math.min(1000, root.long-repeat-delay-ms + 50);
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "重复长按：之后";
+                            note: "之后每次的间隔";
+                            VerticalLayout {
+                                alignment: center;
+                                Stepper {
+                                    text: root.long-repeat-interval-ms + " 毫秒";
+                                    minus => {
+                                        root.long-repeat-interval-ms = Math.max(30, root.long-repeat-interval-ms - 10);
+                                        root.changed();
+                                    }
+                                    plus => {
+                                        root.long-repeat-interval-ms = Math.min(500, root.long-repeat-interval-ms + 10);
+                                        root.changed();
+                                    }
+                                }
+                            }
+                        }
+                        SliderRow {
+                            label: "光标加速度";
+                            note: "光标连发时越按越快";
+                            minimum: 0;
+                            maximum: 100;
+                            unit: "%";
+                            decimals: 0;
+                            value <=> root.cursor-acceleration;
+                            changed => {
+                                root.changed();
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "后台程序";
+                            icon: @image-url("../icons/power.svg");
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Chip {
+                                    dot: true;
+                                    tone: root.core-running ? 4 : 0;
+                                    text: root.core-running ? "运行中" : "未运行";
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "开机自动启动后台";
+                            note: "不开这个窗口，手机也能连";
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    checked <=> root.autostart;
+                                    toggled => {
+                                        root.autostart-changed(root.autostart);
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "配置文件夹";
+                            note: root.folder;
+                            VerticalLayout {
+                                alignment: center;
+                                GhostButton {
+                                    small: true;
+                                    text: "打开";
+                                    has-icon: true;
+                                    icon: @image-url("../icons/folder.svg");
+                                    clicked => {
+                                        root.open-folder();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "日志";
+                            note: "出问题时看这里";
+                            VerticalLayout {
+                                alignment: center;
+                                GhostButton {
+                                    small: true;
+                                    text: "打开";
+                                    has-icon: true;
+                                    icon: @image-url("../icons/folder.svg");
+                                    clicked => {
+                                        root.open-logs();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        alignment: start;
+                        CardHead {
+                            title: "导出和导入";
+                            icon: @image-url("../icons/upload.svg");
+                        }
+                        SettingRow {
+                            label: "导出备份";
+                            note: "布局、方案、设置存成一个文件";
+                            VerticalLayout {
+                                alignment: center;
+                                GhostButton {
+                                    small: true;
+                                    text: "导出备份…";
+                                    clicked => {
+                                        root.export-backup();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "导入备份";
+                            note: "导入前会先备份现在的";
+                            VerticalLayout {
+                                alignment: center;
+                                GhostButton {
+                                    small: true;
+                                    text: "导入备份…";
+                                    clicked => {
+                                        root.import-config();
+                                    }
+                                }
+                            }
+                        }
+                        SettingRow {
+                            label: "遥控器映射";
+                            note: "导入成新的一页";
+                            VerticalLayout {
+                                alignment: center;
+                                MenuButton {
+                                    text: "导入遥控器映射…";
+                                    icon: @image-url("../icons/import.svg");
+                                    popup-width: 200px;
+                                    model: [
+                                        { text: "从本机读取", header: false, key: 0 },
+                                        { text: "选择文件…", header: false, key: 1 },
+                                    ];
+                                    selected(k) => {
+                                        root.import-remote(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ───────────────────────── 关于 ─────────────────────────
+
+export component AboutPage inherits Page {
+    in property <string> version;
+    in property <string> folder;
+    // 手机 App 的版本、型号（连过才知道）
+    in property <string> phone-app;
+    in property <string> phone-model;
+    callback open-folder();
+    // 更新（ui/src/update.rs）：状态标签（色块同 Chip）、下面一行小字（上次检查的时间、出错原因）
+    in property <string> update-status;
+    in property <int> update-tone;
+    in property <string> update-note;
+    in property <bool> update-available;
+    in property <bool> update-checking;
+    in-out property <bool> update-auto: true;
+    callback check-update();
+    callback show-update();
+    callback update-auto-changed(bool);
+    VerticalLayout {
+        alignment: start;
+        spacing: 16px;
+        PageHead {
+            title: "关于";
+            note: "版本与说明";
+        }
+        HorizontalLayout {
+            alignment: start;
+            Card {
+                width: 560px;
+                VerticalLayout {
+                    alignment: start;
+                    padding: 28px;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Image {
+                            source: @image-url("../../assets/logo.svg");
+                            width: 36px;
+                            height: 36px;
+                        }
+                        Text {
+                            text: "蒜鸟";
+                            font-size: 28px;
+                            font-weight: 900;
+                            color: Theme.fg;
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            padding-bottom: 9px;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: Theme.lime-dot;
+                            }
+                        }
+                    }
+                    WrapText {
+                        text: "把手机变成电脑的触控板、快捷键和语音输入。";
+                        font-size: 13.5px;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Chip {
+                            text: "电脑端 " + root.version;
+                        }
+                        Chip {
+                            text: root.phone-app != "" ? "手机 App " + root.phone-app : "手机 App：还没连过";
+                        }
+                        if root.phone-model != "": Chip {
+                            text: root.phone-model;
+                        }
+                    }
+                    Muted {
+                        text: "关掉窗口不影响使用，后台在托盘里继续工作。";
+                        color: Theme.fg2;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Muted {
+                            text: "配置文件夹：" + root.folder;
+                            color: Theme.fg2;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            GhostButton {
+                                small: true;
+                                text: "打开";
+                                has-icon: true;
+                                icon: @image-url("../icons/folder.svg");
+                                clicked => {
+                                    root.open-folder();
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        AboutSlint { }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Card {
+                width: 560px;
+                VerticalLayout {
+                    CardHead {
+                        title: "更新";
+                        icon: @image-url("../icons/refresh.svg");
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Chip {
+                                text: root.update-status;
+                                tone: root.update-tone;
+                                dot: root.update-available;
+                            }
+                        }
+                    }
+                    SettingRow {
+                        label: root.update-available ? "新版本已经发布" : "检查更新";
+                        note: root.update-note;
+                        VerticalLayout {
+                            alignment: center;
+                            if root.update-available: PrimaryButton {
+                                text: "查看更新";
+                                clicked => {
+                                    root.show-update();
+                                }
+                            }
+                            if !root.update-available: GhostButton {
+                                small: true;
+                                text: root.update-checking ? "正在检查…" : "检查更新";
+                                enabled: !root.update-checking;
+                                has-icon: true;
+                                icon: @image-url("../icons/refresh.svg");
+                                clicked => {
+                                    root.check-update();
+                                }
+                            }
+                        }
+                    }
+                    SettingRow {
+                        label: "自动检查更新";
+                        note: "有新版本时提醒你，不会自动安装";
+                        VerticalLayout {
+                            alignment: center;
+                            Toggle {
+                                checked <=> root.update-auto;
+                                toggled => {
+                                    root.update-auto-changed(root.update-auto);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
