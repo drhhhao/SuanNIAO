@@ -404,7 +404,7 @@ mod tests {
     use windows::Win32::Graphics::Gdi::{CloseEnhMetaFile, CreateEnhMetaFileW, Rectangle};
     use windows::Win32::System::DataExchange::CountClipboardFormats;
     use windows::Win32::System::Ole::{CF_HDROP, CF_LOCALE, CF_OEMTEXT, CF_TEXT};
-    use windows::Win32::System::StationsAndDesktops::{CreateWindowStationW, SetProcessWindowStation};
+    use windows::Win32::System::StationsAndDesktops::{CreateWindowStationW, GetProcessWindowStation, SetProcessWindowStation};
 
     /// 剪贴板是整个窗口站共用的：测试一个一个来
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -416,8 +416,13 @@ mod tests {
             let name = HSTRING::from(format!("SuanNIAOClipboardTest{}", std::process::id()));
             let station = CreateWindowStationW(&name, 0, 0x37F, None).expect("建测试窗口站");
             SetProcessWindowStation(station).expect("换到测试窗口站");
-            // 确认真的换过来了（新窗口站的剪贴板是空的、序号从头算），不然一个格式都不写
-            assert!(sequence() != user_seq && CountClipboardFormats() == 0, "没能和用户的剪贴板隔开");
+            // 确认真的换过来了（当前进程窗口站已切到新建测试站，剪贴板为空；原桌面序号非 0 时新站序号也会归零重算）
+            assert!(
+                GetProcessWindowStation().ok() == Some(station)
+                    && (user_seq == 0 || sequence() != user_seq)
+                    && CountClipboardFormats() == 0,
+                "没能和用户的剪贴板隔开"
+            );
         });
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
